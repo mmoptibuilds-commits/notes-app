@@ -1,7 +1,7 @@
 # Stable release procedure
 
-The latest stable release is [Notes 1.3.1](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.1)
-(build `20261127`, published 2026-11-25). Confirm the current release on
+The latest stable release is [Notes 1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2)
+(build `20261128`). Confirm the current release on
 [GitHub](https://github.com/mmoptibuilds-commits/notes-app/releases/latest)
 before preparing a candidate. `tool/last_release_version_code.txt` records the
 last distributed stable build. Update it in the commit after distribution.

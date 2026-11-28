@@ -1,6 +1,6 @@
 # Backlog
 
-Planning register; v1.3.2 implementation is explicitly authorized and in review. Later entries remain proposals unless separately approved. Product requirements: [REQUIREMENTS.md](REQUIREMENTS.md). Candidate release scopes: [ROADMAP.md](ROADMAP.md). Current preparation completed in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). Stable baseline v1.3.1, build 20261127. Planning base `e4c1769804f4bd8891638b1ad288122da36c10ea`.
+Planning register. v1.3.2 is distributed. Later entries remain proposals unless separately approved. Product requirements: [REQUIREMENTS.md](REQUIREMENTS.md). Candidate release scopes: [ROADMAP.md](ROADMAP.md). Current preparation completed in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). Stable baseline v1.3.2, build 20261128. Planning base `e4c1769804f4bd8891638b1ad288122da36c10ea`.
 
 The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 remain stable. Audit rows overlap feature rows and are not additional independent implementation tasks. Evidence references came from the prior inventory; line numbers can drift, and reported bugs must be checked against the current tree. A proposed target is not a commitment. Use ready, in progress, blocked, in review and done only when a task has been explicitly authorized or evidence supports the status. Record owner, branch, base/head SHA and acceptance evidence in the linked issue or task handover; unassigned rows have no worker or branch yet.
 
@@ -11,8 +11,8 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 | ID | Item | Candidate target | Status | Decision / next action | Historical evidence |
 | --- | --- | --- | --- | --- | --- |
-| H001 | Autosave gives up silently after 2000 failed tries | 1.3.2 | in review | Encrypted recovery rows, library review, restart recovery, and continued capped-backoff retries until durable are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
-| H002 | dispose() can skip its own cleanup | 1.3.2 | in review | Serialization failure and disposal cleanup are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
+| H001 | Autosave gives up silently after 2000 failed tries | 1.3.2 | done in v1.3.2 | Encrypted recovery rows, library review, restart recovery, and continued capped-backoff retries until durable are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
+| H002 | dispose() can skip its own cleanup | 1.3.2 | done in v1.3.2 | Serialization failure and disposal cleanup are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
 | H003 | Empty Trash leaves image bytes in the database | 1.3.3 | proposed | A18: safe local/cloud cleanup must account for retained history, pending changes and other devices; defer destructive cleanup until proven. | lib/data/note_repository.dart:327-336 (purge keeps attachments), 339-350 (emptyTrash), 506-514 (collectUnusedAttachments), 604-611 (links rebuilt on save); test/data/note_repository_test.dart:307-309 (only callers); lib/data/migrations.dart:98-104 (attachments table) |
 | H004 | Undo history is wiped when a checklist item moves | 1.4.0 | proposed | Undo and redo must include checklist toggles and completed-section moves. | lib/ui/editor/editor_session.dart:172-186 (_extract and _applyProjectionChange; history cleared at 185); docs/ARCHITECTURE.md:965 (documented limit) |
 | H005 | Very long notes lay out every block up front | Validate / conditional | validate | Measure a long note on a device first (see the benchmark row). Build the lazy path only if the numbers justify it. | docs/ARCHITECTURE.md:947-950 (documented limit) |
@@ -131,13 +131,13 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 | ID | Item | Candidate target | Status | Decision / next action | Historical evidence |
 | --- | --- | --- | --- | --- | --- |
-| H076 | Restore snapshots pile up forever | 1.3.2 | in review | Import snapshots retain at most seven verified copies; unverified files are left alone. | `test/data/app_database_test.dart` |
+| H076 | Restore snapshots pile up forever | 1.3.2 | done in v1.3.2 | Import snapshots retain at most seven verified copies; unverified files are left alone. | `test/data/app_database_test.dart` |
 | H077 | Optional passphrase on the JSON export | 1.9.0 | proposed | Offer encrypted backup alongside readable JSON; verify restore. | lib/ui/data/data_screen.dart:416 (not encrypted); docs/DECISIONS.md:44 (D5); pubspec.yaml:45 (cryptography ^2.9.0); cryptography 2.9.0 source (src/dart/argon2.dart, src/dart/xchacha20.dart) |
 | H078 | Printable recovery key (your call) | Later | deferred | Defer recovery key until backup improvements are stable. | docs/ARCHITECTURE.md:966-967 (documented); no recovery key code in lib (grep); Everything App "Recovery key for auto-backups" |
 | H079 | Screenshot shield on note screens (your call) | Excluded | excluded | Excluded by owner; no screenshot shield. | No FLAG_SECURE or window flags in android/app/src or lib (grep); Everything App "Screenshot shield" (shipped) |
 | H080 | Scheduled encrypted backups | 1.9.0 | proposed | Daily or weekly, chosen folder, keep seven verified backups. | No backup scheduler in lib (the only Timer.periodic is the pairing tick, lib/ui/sync/pair_screen.dart:114); Everything App "Encrypted auto-backups" (shipped) |
-| H081 | Update checks fail without saying why | 1.3.2 | in review | Safe retry guidance and HTTP/update failure cases are covered in the updater handover. | `docs/handovers/v1.3.2-updater.md` |
-| H082 | The too-new database message leaves out the rollback copy | 1.3.2 | in review | Startup recovery guidance points to the expected pre-migration backup; path and short-screen widgets pass. | `test/ui/startup_error_test.dart` |
+| H081 | Update checks fail without saying why | 1.3.2 | done in v1.3.2 | Safe retry guidance and HTTP/update failure cases are covered in the updater handover. | `docs/handovers/v1.3.2-updater.md` |
+| H082 | The too-new database message leaves out the rollback copy | 1.3.2 | done in v1.3.2 | Startup recovery guidance points to the expected pre-migration backup; path and short-screen widgets pass. | `test/ui/startup_error_test.dart` |
 
 ### Look, feel and settings
 
@@ -145,7 +145,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | --- | --- | --- | --- | --- | --- |
 | H083 | Theme does not follow the system | 1.5.0 | proposed | System-following option plus true AMOLED default, charcoal and light. | lib/data/app_settings.dart:10 (AppTheme enum); lib/ui/theme/app_theme.dart:183-186 (dark chosen from the app setting only); Everything App "Editor theme that follows the system theme" (shipped) |
 | H084 | Haptics on more than one action | 1.5.0 | proposed | Add haptics to checklist ticks, pin and delete, behind a setting. | lib/ui/library/library_screen.dart:326-327 (the only HapticFeedback call); Everything App "Haptics everywhere" and "Tactile haptics preferences" (shipped) |
-| H085 | The system reduce-motion setting is ignored | 1.3.2 | in review | System reduced motion disables app motion without changing the saved setting; see S5 handover. | `docs/handovers/v1.3.2-s5.md` |
+| H085 | The system reduce-motion setting is ignored | 1.3.2 | done in v1.3.2 | System reduced motion disables app motion without changing the saved setting; see S5 handover. | `docs/handovers/v1.3.2-s5.md` |
 | H086 | Localisation (your call) | Later | deferred | English only; no localization work planned. | pubspec.yaml (no intl or flutter_localizations); lib/app.dart:107 (only Quill's localisation delegate); Everything App "Full Russian localisation", "Tamil language support" and "Per-app language settings" (shipped) |
 | H087 | Material 3 Expressive styling (your call) | 1.5.0 | proposed | Selective Material 3 Expressive components only where helpful. | No expressive or morphing code in lib (grep); Everything App "Material 3 Expressive design system", "Wavy slider" and "Morphing action buttons" (shipped) |
 | H088 | Dithered background | 1.5.0 | proposed | Optional toggle if inexpensive. | pub.dev material_palette (MIT; 1.6.0; Linux listed); earlier pass: Bayer dither wrap shader |
@@ -179,12 +179,12 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 | ID | Finding | Priority / candidate target | Status | Next action |
 | --- | --- | --- | --- | --- |
-| A01 | Duplicate local sequence numbers | Critical 1.3.2 | in review | Two writer processes now refresh sequence and HLC metadata under the SQLite write lock; see root handover. |
-| A02 | Migration backup rotation | Critical 1.3.2 | in review | Backup replacement is verified and atomic; a failed replacement retains the previous copy. |
-| A03 | Autosave abandons text | Critical 1.3.2 | in review | Encrypted pending drafts survive restart and closed-editor retries continue with capped backoff until durable; see root handover. |
-| A04 | Editor disposal cleanup | High 1.3.2 | in review | Cleanup runs after serialization failure; see root handover. |
-| A05 | Linux archive path validation | Critical 1.3.2 | reproduced; in review; [#9](https://github.com/mmoptibuilds-commits/notes-app/issues/9) | Jammy and Noble mawk reproduce the parser failure; both accept the valid fixture and reject hostile fixtures with the fix. |
-| A06 | LAN quarantine deletion | Critical 1.3.2 | in review | Cloud quarantine limits now preserve unrelated LAN entries and retry unreadable pages; see S4 worker evidence. |
+| A01 | Duplicate local sequence numbers | Critical 1.3.2 | done in v1.3.2 | Two writer processes now refresh sequence and HLC metadata under the SQLite write lock; see root handover. |
+| A02 | Migration backup rotation | Critical 1.3.2 | done in v1.3.2 | Backup replacement is verified and atomic; a failed replacement retains the previous copy. |
+| A03 | Autosave abandons text | Critical 1.3.2 | done in v1.3.2 | Encrypted pending drafts survive restart and closed-editor retries continue with capped backoff until durable; see root handover. |
+| A04 | Editor disposal cleanup | High 1.3.2 | done in v1.3.2 | Cleanup runs after serialization failure; see root handover. |
+| A05 | Linux archive path validation | Critical 1.3.2 | fix shipped; original report open; [#9](https://github.com/mmoptibuilds-commits/notes-app/issues/9) | Jammy and Noble mawk reproduce the parser failure; both accept the valid fixture and reject hostile fixtures with the fix. |
+| A06 | LAN quarantine deletion | Critical 1.3.2 | done in v1.3.2 | Cloud quarantine limits now preserve unrelated LAN entries and retry unreadable pages; see S4 worker evidence. |
 | A07 | Cloud page of 51 | Critical 1.3.3 | validate / proposed | Server pagination can produce more=true at head; add boundary regression. |
 | A08 | Attachment download >192 KiB | Critical 1.3.3 | validate / proposed | Chunk completion mismatch can stop after first chunk. |
 | A09 | More than 100 hashes | High 1.3.3 | validate / proposed | Batch attachment hash checks for initial upload and join. |
@@ -223,7 +223,9 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 ## Tracking and reconciliation
 
+- v1.3.2 retains sqlite3 3.9.1. Authenticated verification against the isolated test cloud was unavailable for this release.
+
 - Preparation is complete. H096–H099 and H108 are not claimed completed by PR #8; verify and place any remaining work in the appropriate release.
-- H023 was previously reported fixed; regression-test rather than blindly reimplement. A05 remains open despite general updater checks passing.
+- H023 was previously reported fixed; regression-test rather than blindly reimplement. The A05 fix shipped. Issue #9 remains open for confirmation of the original report.
 - The historical audit results are not fresh reproductions. Tooling candidate reported 1,668 Flutter passes, seven skips and 25 Worker passes; both main CI jobs passed. Re-establish baseline for each release.
 - Link new tasks to [HANDOVER.md](HANDOVER.md). Do not create duplicate work for overlapping IDs. Update this register after verified changes. Add new ideas without changing existing IDs.

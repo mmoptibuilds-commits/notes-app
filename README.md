@@ -18,7 +18,7 @@ are installed only after you confirm.
 
 [![Get it on Orion Store](https://raw.githubusercontent.com/RookieEnough/Orion-Store/refs/heads/main/assets/orion-badge.png)](https://rookieenough.github.io/Orion-Data/app/?id=notes-app)
 
-The current stable release is [Notes 1.3.1](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.1) (build 20261127). Installed copies of Notes
+The current stable release is [Notes 1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) (build 20261128). Installed copies of Notes
 find later stable releases themselves (Settings → About → App
 updates); pre-releases are never offered.
 
@@ -101,7 +101,9 @@ updates an existing installation with an APK signed by the same certificate.
 
 ## Status
 
-Notes 1.3.1 (build 20261127) is the current stable release, published 2026-11-25.
+Notes 1.3.2 (build 20261128) is the current stable release.
+[Release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2).
+Notes 1.3.1 (build 20261127) was published 2026-11-25.
 [Release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.1).
 Notes 1.3.0 (build 20261126) was also published 2026-11-25:
 [release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.0).

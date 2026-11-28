@@ -1,6 +1,6 @@
 # Notes roadmap
 
-Status: the owner approved v1.3.2 implementation on 2026-11-28; that candidate is active. Later releases remain proposed. Current stable: v1.3.1 (build 20261127). Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). This roadmap does not authorize work on later releases.
+Status: [v1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) is distributed (build 20261128). Later releases remain proposed. Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). This roadmap does not authorize work on later releases.
 
 Read [REQUIREMENTS.md](REQUIREMENTS.md) for accepted product decisions, [BACKLOG.md](BACKLOG.md) for the complete inventory, and [plans/v1.3.2.md](plans/v1.3.2.md) for the approved application patch. Existing [PRODUCT.md](PRODUCT.md) describes current behavior; future decisions do not retroactively change shipped behavior.
 
@@ -11,7 +11,7 @@ Target: a safe v2.0 milestone before December 31, 2026, if all gates pass. Dates
 | Release | Candidate window | Purpose and dependencies | Exit gate |
 | --- | --- | --- | --- |
 | Preparation | Complete | Six skills, four harnesses, isolated worktrees, CI, documentation | PR #8 merged; main CI passed |
-| 1.3.2 | Nov 29–Dec 1 | Data integrity: Linux sequence allocation, recovery backups, draft persistence, updater and quarantine safeguards | Crash/recovery, encrypted migration, relevant updater and regression checks |
+| 1.3.2 | Released | Data integrity: Linux sequence allocation, recovery backups, draft persistence, updater and quarantine safeguards | Crash/recovery, encrypted migration, relevant updater and regression checks |
 | 1.3.3 | Dec 1–4 | Cloud reliability after 1.3.2: pagination, blob downloads, initial upload, request sizing, legacy IDs, retries, relink and safe cleanup | Isolated backend convergence and interruption tests; no silent skipped edits |
 | 1.4.0 | Dec 4–7 | Editor reliability after safe saves and sync: selection/keyboard, formatting, Undo/Redo, code, find/replace, Markdown shortcuts, bounded history | Mouse, keyboard, touch, reopen and sync regression tests |
 | 1.5.0 | Dec 7–11 | Everyday UX: desktop controls, organization, templates, links, details, Android toolbar, themes/backgrounds, change log | Responsive, accessibility, keyboard and performance checks |

@@ -649,10 +649,16 @@ class HttpCloudApi implements CloudApi {
         >= 500 => CloudErrorKind.server,
         _ => CloudErrorKind.malformed,
       };
-      final emptyLibraryLookup =
-          method == 'GET' &&
-          uri.path == '/v1/library' &&
-          result.statusCode == 404;
+      final wrongLibraryPush =
+          push &&
+          result.statusCode == 409 &&
+          err == 'library' &&
+          decoded?['message'] == 'Wrong library';
+      final uploadingLibraryPush =
+          push &&
+          result.statusCode == 409 &&
+          err == 'library' &&
+          decoded?['message'] == 'Library is uploading';
       final conflicts = decoded?['conflicts'];
       if (kind == CloudErrorKind.conflict &&
           conflicts != null &&
@@ -663,12 +669,16 @@ class HttpCloudApi implements CloudApi {
           'Cloud returned an invalid conflict response.',
         );
       }
-      final errorKind = err == 'library' && !emptyLibraryLookup
+      final errorKind = wrongLibraryPush
           ? CloudErrorKind.libraryMismatch
+          : uploadingLibraryPush
+          ? CloudErrorKind.server
           : kind;
       throw CloudApiException(
         errorKind,
-        err == 'row_too_large' && !push
+        uploadingLibraryPush
+            ? 'Cloud library is uploading. Sync will retry automatically.'
+            : err == 'row_too_large' && !push
             ? 'Cloud change row exceeds the requested page size.'
             : err == 'devices'
             ? 'Five devices already use cloud sync. Remove one in Cloud sync settings first.'

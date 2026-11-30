@@ -16,7 +16,10 @@ are synthetic; no live backend was used.
 - Branch: `codex/v133-setup`
 - Worktree: `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`
 - Original setup base: `5257ea143f0f8f11cac9c9eee01dc7c3f033ad0e`
-- Fix round 1 base and current `HEAD`: `56fbcea0149537e9669a0a47c418b926810ec5b1`
+- Initial implementation commit: `56fbcea0149537e9669a0a47c418b926810ec5b1`
+- Fix round 1 commit: `72722d372ef02506ae0d1333dbef237b27ae46c3`
+- Fix round 2 commit: `11bd8da85951e97d6f63e7e609d9bd33eaa09d32`
+- Round 2 race-test integration and fix round 3 base: `60ad4c02e1c983fd695792c71e3aee72968654e5`
 - Candidate commit SHA: none; the brief prohibits Git metadata writes.
 
 ## Files from initial setup implementation
@@ -114,7 +117,9 @@ and this handover. No source or Worker files changed.
 - Owner: sole writer of this worktree.
 - Branch/worktree: `codex/v133-setup`,
   `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`.
-- Base and current `HEAD`: `72722d372ef02506ae0d1333dbef237b27ae46c3`.
+- Base SHA: `72722d372ef02506ae0d1333dbef237b27ae46c3`.
+- Round 2 implementation commit: `11bd8da85951e97d6f63e7e609d9bd33eaa09d32`.
+- Round 2 candidate after race-test integration: `60ad4c02e1c983fd695792c71e3aee72968654e5`.
 - Candidate commit SHA: none; the brief prohibits Git add/commit.
 - Scope changed: `lib/sync/cloud/cloud_service.dart`,
   `test/sync/cloud/cloud_service_test.dart`,
@@ -154,6 +159,63 @@ No live Worker or production backend was used. There are no remaining code
 issues known from this review. The full suite ran before the final redundant
 null-check cleanup; after that equivalent cleanup, the focused cloud files and
 analyzer both passed. No files were staged or committed.
+
+## Fix round 3
+
+- Task: resolve the independent review findings against the round 2 candidate.
+- Owner: sole writer of this worktree.
+- Branch/worktree: `codex/v133-setup`,
+  `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`.
+- Base SHA and `HEAD` before edits: `60ad4c02e1c983fd695792c71e3aee72968654e5`.
+- Candidate commit SHA: none; the brief prohibits Git add/commit.
+- Scope changed: `lib/sync/cloud/cloud_service.dart`,
+  `lib/sync/cloud/cloud_api.dart`, `lib/ui/sync/cloud_screen.dart`,
+  `test/support/fake_cloud_server.dart`,
+  `test/sync/cloud/matrix_join_test.dart`,
+  `test/sync/cloud/http_cloud_api_test.dart`,
+  `test/ui/sync/cloud_screen_test.dart`, `test/ui/sync/support.dart`,
+  `docs/CLOUD_SYNC.md`,
+  `docs/ARCHITECTURE.md`, and this handover. No Worker or migration files
+  changed.
+
+The initial focused run against the unchanged service reproduced the missing
+library, sign-out, phase restoration, stale-base and changed-count regressions,
+and exposed the missing rollback injection test. It also showed the API's broad
+409 mapping and missing UI state. The regression cases were kept strict; a push
+404 now expects `notFound`, while only the Worker's `Wrong library` push
+response means a library mismatch.
+
+| Review finding | Assessment | Fix | Regression evidence |
+|---|---|---|---|
+| 404 on a saved library permanently wedges setup | Real | Keep 404 separate from `cloud.library_mismatch`. Persist `cloud.library_missing`, stop automatic resume without calling init, show a distinct screen, and require verified backup plus explicit re-upload confirmation. Commit the new ID, `cloud_notes` reset and cursor resets together; preserve local rows and edits. Sign-out clears the mismatch marker. | Missing/resume and confirmed-re-upload cases in `matrix_join_test.dart`; explicit confirmation in `cloud_screen_test.dart`; sign-out marker test. |
+| Uploading 409 is persisted as a library mismatch | Real | Map only Worker push 409 `{error:"library",message:"Wrong library"}` to mismatch. Map `Library is uploading` to a retryable server error; keep other library 409s retryable conflicts. Worker source was read only. | Exact wrong-library, uploading, other 409, recovery 409 and push 404 cases in `http_cloud_api_test.dart`; service backoff/no-marker case in `matrix_join_test.dart`. |
+| Resume mismatch branches leave `cloud.phase` uploading | Real | Persist the phase before upload and restore it on a resume mismatch or missing-library result; infer ready/signed-in for older interrupted uploads without a saved phase. | Missing-library and different-library resume cases in `matrix_join_test.dart`. |
+| Re-link keeps old cloud bases absent from both sides | Real | Delete old `cloud_notes` bases inside the re-link transaction, then write bases for exact rows. Local note rows are untouched. | Stale-base re-link case in `matrix_join_test.dart`. |
+| Re-link accepts a report after displayed counts change | Real | Compare the fresh report's matching, pending, local-only, unresolved and unavailable-attachment counts as well as IDs and sequence. | Changed local-only count rejects confirmation and preserves the old link in `matrix_join_test.dart`. |
+| Join transaction rollback lacked fault injection | Real test gap | Add a SQLite trigger that fails after the old bases and cursors would have been reset. | The join test asserts the previous link, both cursors and old cloud base survive rollback. |
+| Handover base/worktree records were stale | Real documentation error | Replace the incorrect “current HEAD” line with distinct implementation, fix-round commits, race-test candidate and fix-round 3 base; record the exact branch and worktree for this round. | Checked branch, worktree path and SHA with `git status --short --branch`, `git rev-parse` and `git worktree list`. |
+
+### Fix round 3 verification
+
+The installed SDK cache rejected writes, so verification used the writable SDK
+copy at `/tmp/notes-flutter-sdk` with the installed path also on `PATH`, as
+required by the brief. The first full-suite attempt used a wrapper that let
+release-test subprocesses resolve `dart` from the read-only installed SDK; the
+9 resulting release-tool failures were environmental. The full suite then
+passed with the writable SDK copy. Loopback tests used synthetic data only; no
+live Worker was used.
+
+| Command | Result |
+|---|---|
+| Focused cloud and UI tests | Passed: 83 tests across `cloud_service_test.dart`, `matrix_join_test.dart`, `http_cloud_api_test.dart` and `cloud_screen_test.dart`. |
+| Full `flutter test --no-pub` | Passed: 1,810 passed, 7 skipped. One initial run had 9 release-tool subprocess failures because `dart` resolved from the read-only installed SDK; rerun with `/tmp/notes-flutter-sdk/bin` first on `PATH` passed. |
+| `dart format lib test tool` | Passed: formatted 255 files; 5 changed. |
+| `flutter analyze --no-pub` | Passed: `No issues found!`. |
+| `git diff --check` | Passed. |
+
+No files were staged or committed. Manual narrow/wide, theme, keyboard and
+accessibility review remains unverified. The coordinator owns staging,
+committing, and arranging review of the committed candidate.
 
 ## Risks and next steps
 

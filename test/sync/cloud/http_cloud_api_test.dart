@@ -167,44 +167,41 @@ void main() {
     },
   );
 
-  test(
-    'an active previous uploader maps recovery 409 to library mismatch',
-    () async {
-      final server = FakeCloudServer(deviceId: 'new-device')
-        ..libraryId = 'library-id'
-        ..state = 'uploading'
-        ..uploaderDeviceId = 'old-device'
-        ..seq = 7
-        ..activeDeviceIds.add('old-device');
-      final url = await server.startHttpServer();
-      addTearDown(server.closeHttpServer);
-      final sessions = MemoryCloudSessionStore()
-        ..session = const CloudSession(
-          deviceId: 'new-device',
-          access: 'test-access',
-          accessExp: 9999999999,
-          refresh: 'test-refresh',
-        );
-      final api = HttpCloudApi(baseUrl: url, sessions: sessions);
-      addTearDown(api.close);
-
-      await expectLater(
-        api.recoverUpload('library-id', 7, 'old-device'),
-        throwsA(
-          isA<CloudApiException>()
-              .having((e) => e.kind, 'kind', CloudErrorKind.libraryMismatch)
-              .having(
-                (e) => e.message,
-                'message',
-                contains('linked cloud library has changed'),
-              ),
-        ),
+  test('an active previous uploader keeps recovery 409 retryable', () async {
+    final server = FakeCloudServer(deviceId: 'new-device')
+      ..libraryId = 'library-id'
+      ..state = 'uploading'
+      ..uploaderDeviceId = 'old-device'
+      ..seq = 7
+      ..activeDeviceIds.add('old-device');
+    final url = await server.startHttpServer();
+    addTearDown(server.closeHttpServer);
+    final sessions = MemoryCloudSessionStore()
+      ..session = const CloudSession(
+        deviceId: 'new-device',
+        access: 'test-access',
+        accessExp: 9999999999,
+        refresh: 'test-refresh',
       );
-      expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
-      expect(server.uploaderDeviceId, 'old-device');
-      expect(server.state, 'uploading');
-    },
-  );
+    final api = HttpCloudApi(baseUrl: url, sessions: sessions);
+    addTearDown(api.close);
+
+    await expectLater(
+      api.recoverUpload('library-id', 7, 'old-device'),
+      throwsA(
+        isA<CloudApiException>()
+            .having((e) => e.kind, 'kind', CloudErrorKind.conflict)
+            .having(
+              (e) => e.message,
+              'message',
+              contains('changed on another device'),
+            ),
+      ),
+    );
+    expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
+    expect(server.uploaderDeviceId, 'old-device');
+    expect(server.state, 'uploading');
+  });
 
   test('an authenticated POST with a body carries its bearer header', () async {
     // Regression: the authorization header used to be set after the body was
@@ -283,19 +280,50 @@ void main() {
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
-            CloudErrorKind.libraryMismatch,
+            CloudErrorKind.notFound,
           ),
         ),
       );
 
-      final wrongLibrary = apiFor(409, '{"error":"library"}');
+      final wrongLibrary = apiFor(
+        409,
+        '{"error":"library","message":"Wrong library"}',
+      );
       await expectLater(
-        wrongLibrary.library(),
+        wrongLibrary.push('library-id', 'batch-id', const []),
         throwsA(
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
             CloudErrorKind.libraryMismatch,
+          ),
+        ),
+      );
+
+      final uploadingLibrary = apiFor(
+        409,
+        '{"error":"library","message":"Library is uploading"}',
+      );
+      await expectLater(
+        uploadingLibrary.push('library-id', 'batch-id', const []),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.server)
+              .having((e) => e.message, 'message', contains('uploading')),
+        ),
+      );
+
+      final otherLibraryError = apiFor(
+        409,
+        '{"error":"library","message":"Library unavailable"}',
+      );
+      await expectLater(
+        otherLibraryError.push('library-id', 'batch-id', const []),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.conflict,
           ),
         ),
       );

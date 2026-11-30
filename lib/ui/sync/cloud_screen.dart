@@ -129,6 +129,9 @@ class _CloudScreenState extends State<CloudScreen> {
       return _signedOut(context, cloud);
     }
     if (cloud.needsRelink) return _relink(context, cloud);
+    if (status.phase == CloudPhase.libraryMissing) {
+      return _upload(context, cloud, missing: true);
+    }
     if (status.phase == CloudPhase.uploading) return _uploading(context, cloud);
     if (status.phase == CloudPhase.ready || status.phase == CloudPhase.paused) {
       return _ready(context, cloud);
@@ -211,20 +214,34 @@ class _CloudScreenState extends State<CloudScreen> {
     ],
   );
 
-  Widget _upload(BuildContext context, CloudService cloud) {
+  Widget _upload(
+    BuildContext context,
+    CloudService cloud, {
+    bool missing = false,
+  }) {
     final summary = cloud.localSummary();
     final backup = _backup;
     return _Card(
       children: [
-        Text('Upload this library', style: _titleStyle(context)),
+        Text(
+          missing ? 'Cloud library missing' : 'Upload this library',
+          style: _titleStyle(context),
+        ),
         const SizedBox(height: 8),
+        if (missing)
+          const Text(
+            'The linked cloud library no longer exists. A new library will receive every local folder and note, including previously synced notes. Local notes and pending edits stay on this device.',
+          ),
+        if (missing) const SizedBox(height: 8),
         Text(
           '${_plural(summary['notes'] ?? 0, 'note')} · ${_plural(summary['folders'] ?? 0, 'folder')} · ${_plural(summary['images'] ?? 0, 'image')} · ${_size(summary['bytes'] ?? 0)}',
         ),
-        const SizedBox(height: 8),
-        const Text(
-          'This makes a one-time copy. The server will hold a readable copy of your notes.',
-        ),
+        if (!missing) ...[
+          const SizedBox(height: 8),
+          const Text(
+            'This makes a one-time copy. The server will hold a readable copy of your notes.',
+          ),
+        ],
         const SizedBox(height: 16),
         Text('1. Verified backup', style: _titleStyle(context)),
         const SizedBox(height: 6),
@@ -248,24 +265,35 @@ class _CloudScreenState extends State<CloudScreen> {
             ),
           ),
         const SizedBox(height: 16),
-        Text('2. Upload', style: _titleStyle(context)),
+        Text(
+          missing ? '2. Re-upload' : '2. Upload',
+          style: _titleStyle(context),
+        ),
         const SizedBox(height: 6),
         _button(
-          'Upload this library',
+          missing ? 'Re-upload this library' : 'Upload this library',
           backup == null || _working
               ? null
               : () async {
                   final ok = await confirmDialog(
                     context,
-                    title: 'Upload this library?',
-                    message:
-                        'The server will store a readable copy of these notes. A verified backup is ready at ${backup.path}.',
-                    confirmLabel: 'Upload',
+                    title: missing
+                        ? 'Re-upload to a new cloud library?'
+                        : 'Upload this library?',
+                    message: missing
+                        ? 'This will create a new cloud library and upload all local folders and notes, including previously synced notes. Pending local edits are included. A verified backup is ready at ${backup.path}.'
+                        : 'The server will store a readable copy of these notes. A verified backup is ready at ${backup.path}.',
+                    confirmLabel: missing ? 'Re-upload' : 'Upload',
                   );
                   if (ok) {
                     await _act(
-                      () => cloud.uploadLibrary(backup),
-                      success: 'Upload complete.',
+                      () => cloud.uploadLibrary(
+                        backup,
+                        reuploadMissingLibrary: missing,
+                      ),
+                      success: missing
+                          ? 'Re-upload complete.'
+                          : 'Upload complete.',
                     );
                   }
                 },

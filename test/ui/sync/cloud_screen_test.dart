@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notes/app.dart';
 import 'package:notes/platform/bootstrap.dart';
@@ -70,6 +71,43 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     expect((services.cloud! as FakeCloudService).uploads, 1);
+  });
+
+  testWidgets('missing library offers a confirmed re-upload', (tester) async {
+    final services = servicesWithCloud(phase: CloudPhase.libraryMissing);
+    addTearDown(services.close);
+    final cloud = services.cloud! as FakeCloudService;
+    cloud.testStatus = const CloudStatus(
+      phase: CloudPhase.libraryMissing,
+      needsAttention: true,
+    );
+    await pump(tester, services);
+
+    expect(find.text('Cloud library missing'), findsOneWidget);
+    expect(
+      find.textContaining('including previously synced notes'),
+      findsOneWidget,
+    );
+    expect(find.text('Re-upload this library'), findsOneWidget);
+    expect(cloud.uploads, 0);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.textContaining('Verified: 3 notes'), findsOneWidget);
+    await tester.tap(find.text('Re-upload this library'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    expect(find.text('Re-upload'), findsOneWidget);
+    expect(cloud.uploads, 0);
+    await tester.tap(find.text('Re-upload').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+
+    expect(cloud.uploads, 1);
+    expect(cloud.lastReuploadMissingLibrary, isTrue);
   });
 
   testWidgets('unavailable build explains that cloud sync is unavailable', (
@@ -199,34 +237,39 @@ void main() {
   testWidgets('renders themes at large text scale without overflow', (
     tester,
   ) async {
-    for (final theme in AppTheme.values) {
-      for (final size in [const Size(412, 850), const Size(1280, 850)]) {
-        for (final scale in [1.4, 2.0]) {
-          final services = servicesWithCloud(phase: CloudPhase.signedIn);
-          addTearDown(services.close);
-          services.settings.theme = theme;
-          tester.view.devicePixelRatio = 1;
-          tester.view.physicalSize = size;
-          await tester.pumpWidget(
-            MediaQuery(
-              data: MediaQueryData(textScaler: TextScaler.linear(scale)),
-              child: AppScope(
-                services: services,
-                child: MaterialApp(
-                  debugShowCheckedModeBanner: false,
-                  theme: buildTheme(services.settings),
-                  home: const CloudScreen(),
+    for (final phase in [CloudPhase.signedIn, CloudPhase.libraryMissing]) {
+      for (final theme in AppTheme.values) {
+        for (final size in [const Size(412, 850), const Size(1280, 850)]) {
+          for (final scale in [1.4, 2.0]) {
+            final services = servicesWithCloud(phase: phase);
+            addTearDown(services.close);
+            services.settings.theme = theme;
+            tester.view.devicePixelRatio = 1;
+            tester.view.physicalSize = size;
+            await tester.pumpWidget(
+              MediaQuery(
+                data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+                child: AppScope(
+                  services: services,
+                  child: MaterialApp(
+                    debugShowCheckedModeBanner: false,
+                    theme: buildTheme(services.settings),
+                    home: const CloudScreen(),
+                  ),
                 ),
               ),
-            ),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 350));
-          expect(
-            tester.takeException(),
-            isNull,
-            reason: '$theme $size scale $scale',
-          );
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 350));
+            if (phase == CloudPhase.libraryMissing) {
+              expect(find.text('Cloud library missing'), findsOneWidget);
+            }
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: '$phase $theme $size scale $scale',
+            );
+          }
         }
       }
     }

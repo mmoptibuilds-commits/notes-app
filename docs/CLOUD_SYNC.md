@@ -206,8 +206,13 @@ Request `{libraryId, batchId, rows:[{kind, id, baseRev, digest, row}]}`, at most
    a failure is logged and reported as `headStale:true`, the push is still
    committed and clients also re-check Neon periodically, section 4).
 
-A wrong `libraryId` is `409 {error:"library"}`. A library in state `uploading`
-accepts pushes only from `uploaderDeviceId`.
+A wrong `libraryId` returns `409 {error:"library",message:"Wrong library"}`. A
+library in state `uploading` accepts pushes only from `uploaderDeviceId`; a
+push from another device returns
+`409 {error:"library",message:"Library is uploading"}`. Clients treat that
+uploading response as retryable with backoff. Only the exact `Wrong library`
+push response is a persistent library mismatch; other `409` library errors
+remain retryable conflicts.
 
 ### 3.6 Schema and logging
 
@@ -246,8 +251,9 @@ measured monthly total.
   Written in the same transaction as the cursors.
 * Cursors and state live in `local_meta` (device local, never synced):
   `cloud.library_id`, `cloud.pull_seq`, `cloud.push_seq` (local change counter up
-  to which rows were pushed), `cloud.state`, and the persistent
-  `cloud.library_mismatch` re-link marker.
+  to which rows were pushed), `cloud.state`, the persistent
+  `cloud.library_mismatch` re-link marker, and the separate
+  `cloud.library_missing` marker for an absent saved library.
 * Production tokens live in `flutter_secure_storage` (entry
   `notes.cloud.session.v1`), never in SQLite or settings. With `NOTES_DATA_DIR`
   set, that instance stores its session in its own plain-text
@@ -349,10 +355,14 @@ state are per device.
   the transfer before storing the library ID locally. The route changes only
   the uploader; records, blobs, sequence and cached head remain intact. An
   existing saved library ID must match the uploading target; otherwise the
-  upload is refused and the saved link is preserved. When an upload accepts a
-  previously absent link, it clears `cloud_notes`, `pull_seq` and
-  `push_seq` in the same transaction that stores the new library ID. A ready
-  library cannot be taken over.
+  upload is refused and the saved link is preserved. If `GET /v1/library`
+  returns 404 for a saved link, automatic resume stops and surfaces a distinct
+  missing-library state. It does not initialize a replacement. After a verified
+  backup, the user can explicitly confirm re-upload; then a new library ID,
+  cleared `cloud_notes`, and reset `pull_seq`/`push_seq` are committed together.
+  Every local row is uploaded again, including rows that had synced before, and
+  local notes and pending edits remain on the device. A ready library cannot be
+  taken over.
 * **Join** (every other device): read-only dry run first. Compare
   `GET /manifest` with local rows by `(kind, id, digest)`, check attachment
   references (`blobs/check` for every hash local notes reference, in deduplicated
@@ -373,11 +383,14 @@ attachments are either remotely complete or available locally. The user sees
 counts and must confirm. Confirmation repeats the check, then atomically changes
 the library ID and pull cursor, stores bases for exact rows, and preserves the
 push watermark or rewinds it to include verified pending rows. Local pending
-edits are then pushed by normal sync. Any unresolved row, unavailable
-attachment, library change during the check, or local edit during the check
-blocks re-linking without changing the local library. A Retry-After deadline
-blocks both the inspection and confirmation requests until it expires, and the
-inspection report is rejected if the remote library changes before confirmation.
+edits are then pushed by normal sync. Confirmation also compares the report's
+row counts with the fresh inspection and removes old `cloud_notes` bases before
+writing the exact rows for the new library. Any unresolved row, unavailable
+attachment, changed report counts, library change during the check, or local
+edit during the check blocks re-linking without changing the local library. A
+Retry-After deadline blocks both the inspection and confirmation requests until
+it expires, and the inspection report is rejected if the remote library changes
+before confirmation.
 
 Blob checks deduplicate hashes and send at most 100 per request for upload,
 join and re-link. Responses are checked for hashes outside the request, overlap

@@ -46,6 +46,7 @@ class FakeCloudService extends CloudService {
   );
   bool testNeedsRelink = false;
   bool failSignIn = false;
+  bool lastReuploadMissingLibrary = false;
   int uploads = 0, joins = 0, relinks = 0;
 
   @override
@@ -89,8 +90,10 @@ class FakeCloudService extends CloudService {
   Future<void> uploadLibrary(
     VerifiedBackup backup, {
     void Function(CloudSyncProgress)? onProgress,
+    bool reuploadMissingLibrary = false,
   }) async {
     uploads++;
+    lastReuploadMissingLibrary = reuploadMissingLibrary;
   }
 
   @override

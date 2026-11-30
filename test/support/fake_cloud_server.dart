@@ -18,6 +18,7 @@ class FakeCloudServer implements CloudApi {
   String createdAt = '2026-01-01T00:00:00.000Z';
   int seq = 0;
   int requestCount = 0;
+  int libraryCalls = 0, initCalls = 0;
   int headCalls = 0, changesCalls = 0, pushCalls = 0;
   int blobPutCalls = 0;
   int? blobCheckCallsAtReady;
@@ -262,6 +263,7 @@ class FakeCloudServer implements CloudApi {
 
   @override
   Future<CloudLibraryInfo> library() async {
+    libraryCalls++;
     await _before();
     if (state == 'empty') {
       throw const CloudApiException(
@@ -283,6 +285,7 @@ class FakeCloudServer implements CloudApi {
 
   @override
   Future<Map<String, Object?>> initLibrary() async {
+    initCalls++;
     await _before();
     if (state != 'empty') {
       throw const CloudApiException(

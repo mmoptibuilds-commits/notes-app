@@ -155,6 +155,7 @@ A record is one note row or one folder row exactly as the app serializes it
 | `GET /v1/head` | yes | **no** | `{libraryId|null, state, seq}` from the Coordinator |
 | `GET /v1/library` | yes | yes | `{libraryId, state, createdAt, seq, counts:{notes,folders,blobs}, uploaderDeviceId}` or 404 when none |
 | `POST /v1/library/init` | yes | yes | `{libraryId, deviceId}`: creates the singleton in state `uploading`; 409 with the existing library if there is one |
+| `POST /v1/library/recover-upload` | yes | yes | `{libraryId, expectedSeq, previousUploaderDeviceId}`: safely transfers an interrupted upload to the requesting device without resetting its data |
 | `POST /v1/library/ready` | yes | yes | `{libraryId}`: `uploading` to `ready` (joiners require `ready`) |
 | `GET /v1/changes?since=&limit=&maxBytes=` | yes | yes | records with `seq > since`, ascending; `{libraryId, rows, next, more, head}`; defaults 50 rows / 256 KiB, maximum 100 / 256 KiB |
 | `POST /v1/push` | yes | yes | section 3.5 |
@@ -167,6 +168,24 @@ A record is one note row or one folder row exactly as the app serializes it
 Migration `0002_changes_bytes.sql` adds the per-row `bytes` response field; it
 must be applied before deploying the bundle that consumes it. The Worker never decodes or encodes blob bytes: Postgres does
 (`encode(substring(...),'base64')`, `decode($1,'base64')`, built-in `sha256()`).
+
+Change pages preserve the installed v1 fields and types. The Worker uses one
+extra database row only to determine whether another change exists; it never
+includes that lookahead row in `rows`, so the response has at most the
+requested (normalized to 1–100) row limit. Byte truncation also sets `more`.
+`next` is the last returned numeric `seq`, or the request's `since` when no rows
+are returned. Callers resume with `since=next`; sequence gaps are valid. The
+ordered rows and `head` come from the same database query snapshot. A later
+request can report a newer `head` as new changes arrive, and resuming from the
+previous `next` includes them without skipping changes. An exhausted page has
+`rows: []`, `next` equal to `since`, and `more: false`.
+
+For `GET /v1/blobs/{sha256}`, the database query still exposes only completely
+stored blobs. The response's `complete` means this range contains the final
+stored bytes: it is true when `offset + decoded data length` reaches `size`,
+and false for an earlier slice. `offset` echoes the requested byte position;
+the next request starts at `offset + decoded data length`. The client can stop
+on `complete`, then checks the assembled size and SHA-256 before local storage.
 
 ### 3.5 Push (all or nothing, retry safe)
 
@@ -187,8 +206,13 @@ Request `{libraryId, batchId, rows:[{kind, id, baseRev, digest, row}]}`, at most
    a failure is logged and reported as `headStale:true`, the push is still
    committed and clients also re-check Neon periodically, section 4).
 
-A wrong `libraryId` is `409 {error:"library"}`. A library in state `uploading`
-accepts pushes only from `uploaderDeviceId`.
+A wrong `libraryId` returns `409 {error:"library",message:"Wrong library"}`. A
+library in state `uploading` accepts pushes only from `uploaderDeviceId`; a
+push from another device returns
+`409 {error:"library",message:"Library is uploading"}`. Clients treat that
+uploading response as retryable with backoff. Only the exact `Wrong library`
+push response is a persistent library mismatch; other `409` library errors
+remain retryable conflicts.
 
 ### 3.6 Schema and logging
 
@@ -227,51 +251,95 @@ measured monthly total.
   Written in the same transaction as the cursors.
 * Cursors and state live in `local_meta` (device local, never synced):
   `cloud.library_id`, `cloud.pull_seq`, `cloud.push_seq` (local change counter up
-  to which rows were pushed), `cloud.state`.
+  to which rows were pushed), `cloud.state`, the persistent
+  `cloud.library_mismatch` re-link marker, and the separate
+  `cloud.library_missing` marker for an absent saved library.
 * Production tokens live in `flutter_secure_storage` (entry
   `notes.cloud.session.v1`), never in SQLite or settings. With `NOTES_DATA_DIR`
   set, that instance stores its session in its own plain-text
   `cloud-session.json` file. Treat it as a credential and use only the test
   Worker; do not commit it.
 
+Sign-out clears both persistent library-state markers,
+`cloud.library_mismatch` and `cloud.library_missing`. It keeps the saved library
+ID and local notes. The next signed-in sync classifies the current Worker
+response again; clearing a marker never creates or links a replacement library.
+
 ### 5.2 Sync cycle (`CloudSyncEngine`)
+
+`HttpCloudApi` uses one library-response classifier for pull, push, blob
+transfer, library lookup, initialization, upload recovery and ready marking.
+`No library` 404s and successful responses with a null `libraryId` mean the
+linked library is missing. The Worker's ambiguous push `Wrong library` response
+and the recovery/ready `409` responses are checked against the current library
+so a missing row becomes missing, a different ID becomes a mismatch, and an
+upload still owned by another device stays retryable as uploading. Push row
+conflicts remain genuine conflicts. The blob-download `Blob not found` response
+remains an unavailable attachment, and does not mark the library missing.
+An upload owned by a different active device retries with backoff and shows that
+the device is re-uploading the library. An interrupted upload owned by this
+device resumes locally, and a revoked previous uploader can be recovered after
+the local snapshot is verified. These cases never trigger an automatic re-link.
 
 1. Pull: `GET /changes?since=pull_seq` page by page. Each page is applied in one
    transaction together with the cursor, `cloud_notes` updates and the local clock
    `observe` calls: rows go through `RemoteApplier`-equivalent merge. When the local
    row is concurrent with the pulled row and a base exists, use
    `threeWayMerge` (section 6). Otherwise use `mergeNotes` (whole-document conflict
-   copy). Clock skew guard (2 days) applies as on LAN. Malformed rows are kept
-   in cloud quarantine, counted in cloud status, and retried before each later
-   pull. A newer cloud row can replace a retained row with the same kind and
-   ID. A pull can advance past an unreadable row only after retaining its
-   complete payload. If retention would exceed 100 cloud entries or 256 KiB for
-   one entry, the whole page and its cursor roll back for retry. LAN quarantine
-   entries survive cloud pulls and remain available for their peer's next
-   session.
+   copy). Cloud validates lowercase v1 UUIDs on record IDs and note `folderId` /
+   `conflictOf` references, and rejects inconsistent revision/digest pairs.
+   Clock skew guard (2 days) applies as on LAN and stops sync without
+   quarantining the row. Malformed rows are kept in cloud quarantine, counted in
+   cloud status, and retried before each later pull. A newer cloud row can
+   replace a retained row with the same kind and ID. A pull can advance past an
+   unreadable row only after retaining its complete payload. If retention would
+   exceed 100 cloud entries or 256 KiB for one entry, the whole page and its
+   cursor roll back for retry. LAN quarantine entries survive cloud pulls and
+   remain available for their peer's next session.
 2. Push: candidates are rows with `local_seq > push_seq` whose digest differs
    from `cloud_notes.digest` (so rows merely received from the server are not
-   echoed back). Send in batches of at most 50 rows / 256 KiB with
-   `baseRev = cloud_notes.rev` (0 if absent). On `200`, update `cloud_notes`
-   (`rev`, `digest`, new base = what was pushed) and advance `push_seq` in one
-   transaction. On `409`, apply the returned conflicts: full current rows are
-   merged locally; a `{kind,id,missing:true}` entry clears stale revision
-   bookkeeping so that record can be retried as a new insert. Then retry, at
-   most 5 rounds, before reporting and backing off.
-3. Blobs: for pushed or pulled notes, attachments with missing bytes are fetched
-   (verify SHA-256 before storing, as on LAN); local blobs missing on the server
-   are checked with `blobs/check` and uploaded in 96 KiB chunks (resume by the
-   returned length). Blobs are uploaded before the notes that reference them are
-   pushed.
+   echoed back). Non-v1 IDs, non-v1 `folderId`/`conflictOf` references,
+   unrepresentable JSON values (NUL, unpaired UTF-16 surrogates, out-of-range
+   numbers), and rows over 180 KiB stay unmodified in the local repository with
+   durable issue state in `local_meta` (`cloud.push_issue.*`) surfaced in cloud
+   status. Eligible rows are batched using the exact encoded UTF-8 `/v1/push`
+   body (`libraryId`, `batchId`, row envelopes, punctuation and escaping), at
+   most 50 rows / 256 KiB, with `baseRev = cloud_notes.rev` (0 if absent). On
+   `200`, update `cloud_notes` (`rev`, `digest`, new base = what was pushed),
+   clear any prior push issue for accepted rows, and advance `cloud.push_seq`
+   only up to the earliest uncompleted sequence. Explicit per-row Worker
+   rejections (`413 row_too_large` or `400 Invalid record`) split the batch to
+   isolate and record only the failing row; network, rate-limit, authorization
+   and clock-skew errors are never reclassified as per-row defects. On `409`,
+   verify `libraryId` and apply the conflict group atomically inside a
+   savepoint: full current rows are merged locally, a `{kind,id,missing:true}`
+   entry clears stale revision bookkeeping, and an unreadable conflict row rolls
+   back the entire conflict group and retains the failed row in cloud
+   quarantine. After 5 unresolved conflict rounds for a record within one sync,
+   its conflict evidence is persisted in `local_meta` and the record is deferred
+   for that run so unrelated valid changes still commit without advancing
+   `cloud.push_seq` past the unresolved edit.
+3. Blobs: planning reads `NoteRepository.cloudAttachmentMetadata()` (including
+   dangling `note_attachments` references) without loading stored blob bytes,
+   then checks hashes with `blobs/check`. Attachment bytes are loaded only for
+   blobs that need missing or partial upload (resuming from the returned length
+   in 96 KiB chunks); missing local bytes with missing/partial remote state,
+   hash mismatches, invalid hashes, or failed transfers remain in
+   `unavailableBlobs` and hold back only the notes referencing them. Missing
+   remote blobs for local placeholders are fetched, SHA-256 verified before
+   storage, and checked before pushing referencing notes.
 4. Folders are records exactly like notes (kind `folder`), pushed before notes.
 
 Every step is idempotent: replaying a pull page or a push batch changes nothing.
 Progress is persisted after each page or batch. Local saves never wait for the
 network: the engine runs asynchronously, reads and writes only through
 `NoteRepository` / `AppDatabase.transaction`, and a failing sync never blocks or
-fails an editor save. Network errors back off (30 s, 2 min, 10 min, 30 min), but
-the first head poll that succeeds after a failure syncs at once, and a manual
-**Sync now** always tries immediately.
+fails an editor save. Network errors back off (30 s, 2 min, 10 min, 30 min);
+server `Retry-After` delays replace the backoff for that failure. Head polls,
+local-edit debounce, queued follow-up runs and lifecycle resume do not bypass an
+active retry deadline. Re-link inspection and confirmation also wait for the
+deadline. A queued manual request is dropped if its active run receives a new
+deadline. **Sync now** explicitly clears the deadline and tries immediately.
 
 ### 5.3 Triggers (`CloudService`, a `ChangeNotifier`)
 
@@ -291,16 +359,65 @@ state are per device.
   verified backup (existing export written atomically, then re-read, parsed with
   `parseExport` and compared with the same consistent read snapshot of rows,
   attachments and local sequence),
-  then `library/init`, blobs, folders and notes in batches (progress persisted;
-  resumable after a crash or lost connection), then `library/ready`.
+  then `library/init`, blobs, folders and notes using the same exact UTF-8 push
+  batching and incompatible/oversized deferral rules as regular sync (progress
+  persisted; resumable after a crash or lost connection), then `library/ready`.
+  Initial-upload push batches use the regular sync row-isolation rule too: an
+  explicit `row_too_large` or invalid-record rejection is split until the bad
+  row is isolated and durably surfaced, while accepted rows progress. On resume,
+  the client checks that the remote manifest is a subset of the verified local
+  snapshot before continuing. If the library is still `uploading` under another
+  device, it requests `recover-upload` with that library's exact ID, sequence
+  and current uploader ID. The Worker transfers ownership only if the sequence
+  and uploader still match, the predecessor is revoked or absent, and the
+  requesting device is active. The client refreshes the library and confirms
+  the transfer before storing the library ID locally. The route changes only
+  the uploader; records, blobs, sequence and cached head remain intact. An
+  existing saved library ID must match the uploading target; otherwise the
+  upload is refused and the saved link is preserved. If any classified Worker
+  response shows that a saved library is absent, automatic resume stops and surfaces a distinct
+  missing-library state. It does not initialize a replacement. After a verified
+  backup, the user can explicitly confirm re-upload; then a new library ID,
+  cleared `cloud_notes`, and reset `pull_seq`/`push_seq` are committed together.
+  Every local row is uploaded again, including rows that had synced before, and
+  local notes and pending edits remain on the device. A ready library cannot be
+  taken over.
 * **Join** (every other device): read-only dry run first. Compare
   `GET /manifest` with local rows by `(kind, id, digest)`, check attachment
-  references (`blobs/check` for every hash local notes reference), and folder
+  references (`blobs/check` for every hash local notes reference, in deduplicated
+  groups of at most 100 hashes), and folder
   references. Report counts only (identical, only here, only on server,
   differing, missing attachments). Only an exact match may join; on any mismatch
   nothing is written, both copies stay as they are, and the screen shows the
   report. Joining writes bookkeeping only (`cloud_notes`, cursors), then pulls.
-  An empty device joins by pulling.
+  If the saved link names another library, the new ID and reset of
+  `cloud_notes`, `pull_seq` and `push_seq` happen in one transaction. An empty
+  device joins by pulling.
+
+**Re-link** is separate from join and is offered when the library ID already
+stored on this device no longer matches the account's current library. A
+read-only check compares local rows with the ready library, recognizes saved
+cloud bases for pending local edits, checks folder references and verifies
+attachments are either remotely complete or available locally. The user sees
+counts and must confirm. Confirmation repeats the check, then atomically changes
+the library ID and pull cursor, stores bases for exact rows, and preserves the
+push watermark or rewinds it to include verified pending rows. Local pending
+edits are then pushed by normal sync. Confirmation also compares the report's
+row counts with the fresh inspection, writes exact-row bases for the new library,
+keeps the verified common bases for pending edits, and deletes other old bases.
+Keeping those pending bases lets a later pull merge a concurrent remote edit
+against the verified common ancestor. Any unresolved row, unavailable
+attachment, changed report counts, library change during the check, or local
+edit during the check blocks re-linking without changing the local library. A
+Retry-After deadline blocks both the inspection and confirmation requests until
+it expires, and the inspection report is rejected if the remote library changes
+before confirmation.
+
+Blob checks deduplicate hashes and send at most 100 per request for upload,
+join and re-link. Responses are checked for hashes outside the request, overlap
+between missing and partial results, and invalid partial offsets. A partial
+offset must be nonnegative and less than the expected attachment size; malformed
+responses stop the operation instead of being treated as upload progress.
 
 Run the live integration check against an isolated test Worker with
 `CLOUD_LIVE_URL=https://<test-worker> flutter test test/live/cloud_live_test.dart`.

@@ -11,8 +11,213 @@ import 'package:notes/sync/cloud/record_digest.dart';
 import 'package:notes/sync/peers.dart';
 
 import '../../support/fake_cloud_server.dart';
+import 'fake_http_client.dart';
 
 void main() {
+  test(
+    'a null change-page library ID is surfaced as a missing library',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      db.transaction(() => db.setMeta('cloud.library_id', 'linked-library'));
+      final api = HttpCloudApi(
+        baseUrl: Uri.parse('https://worker.example.invalid'),
+        sessions: MemoryCloudSessionStore(),
+        client: ScriptedHttpClient(
+          (_, uri) => uri.path == '/v1/changes'
+              ? (
+                  status: 200,
+                  body: '{"libraryId":null,"rows":[],"next":0,"more":false,"head":0}',
+                )
+              : (status: 500, body: '{"error":"unexpected"}'),
+        ),
+      );
+      addTearDown(api.close);
+
+      await expectLater(
+        CloudSyncEngine(repo, api).sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (error) => error.kind,
+            'kind',
+            CloudErrorKind.libraryMissing,
+          ),
+        ),
+      );
+      expect(db.getMeta('cloud.pull_seq'), isNull);
+    },
+  );
+
+  test(
+    'a blob upload No library response escapes attachment handling',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final source = repo.putAttachment(
+        Uint8List.fromList([1, 2, 3]),
+        'image/test',
+      );
+      repo.createNote(
+        id: '00000000-0000-4000-8000-00000000e101',
+        title: 'attachment reference',
+        body: jsonEncode([
+          {
+            'insert': {'image': source},
+          },
+          {'insert': '\n'},
+        ]),
+      );
+      db.transaction(() => db.setMeta('cloud.library_id', 'linked-library'));
+      final hash = source.substring(attachmentScheme.length);
+      final api = HttpCloudApi(
+        baseUrl: Uri.parse('https://worker.example.invalid'),
+        sessions: MemoryCloudSessionStore(),
+        client: ScriptedHttpClient((_, uri) {
+          if (uri.path == '/v1/changes') {
+            return (
+              status: 200,
+              body: '{"libraryId":"linked-library","rows":[],"next":0,"more":false,"head":0}',
+            );
+          }
+          if (uri.path == '/v1/blobs/check') {
+            return (status: 200, body: '{"missing":["$hash"],"partial":{}}');
+          }
+          return (
+            status: 404,
+            body: '{"error":"library","message":"No library"}',
+          );
+        }),
+      );
+      addTearDown(api.close);
+
+      await expectLater(
+        CloudSyncEngine(repo, api).sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (error) => error.kind,
+            'kind',
+            CloudErrorKind.libraryMissing,
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'explicit push row rejection is isolated and clears after a repair',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      final engine = CloudSyncEngine(repo, server);
+      const bad = 'd0000000-0000-4000-8000-00000000000a';
+      const good = 'd0000000-0000-4000-8000-00000000000b';
+      repo.createNote(id: bad, title: 'rejected');
+      repo.createNote(id: good, title: 'healthy');
+      server.pushFault = (rows) =>
+          rows.any((row) => row.row['title'] == 'rejected')
+          ? const CloudApiException(
+              CloudErrorKind.pushRowTooLarge,
+              'Rejected row.',
+            )
+          : null;
+
+      await engine.sync();
+      expect(server.pushCalls, 3); // whole group, rejected row, healthy row
+      expect(server.records.keys, ['note:$good']);
+      expect(engine.pushSeq, 0);
+      expect(CloudSyncEngine(repo, server).oversizedRows, {'note:$bad'});
+      final note = repo.getNote(bad)!;
+      repo.saveContent(
+        bad,
+        title: 'repaired',
+        body: note.body,
+        base: note.contentVv,
+      );
+      await engine.sync();
+      expect(server.records['note:$bad']!.row['title'], 'repaired');
+      expect(server.records['note:$good']!.rev, 1);
+      expect(engine.oversizedRows, isEmpty);
+      expect(engine.pushSeq, db.currentSeq);
+    },
+  );
+
+  test(
+    'network, rate limit and revocation never split or blame push rows',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      final engine = CloudSyncEngine(repo, server);
+      repo.createNote(title: 'one');
+      repo.createNote(title: 'two');
+      for (final kind in [
+        CloudErrorKind.network,
+        CloudErrorKind.rateLimited,
+        CloudErrorKind.unauthorized,
+      ]) {
+        final before = server.pushCalls;
+        server.pushFault = (_) => CloudApiException(
+          kind,
+          'Synthetic request failure.',
+          retryAfter: const Duration(seconds: 8),
+        );
+        await expectLater(
+          engine.sync(),
+          throwsA(
+            isA<CloudApiException>()
+                .having((e) => e.kind, 'kind', kind)
+                .having(
+                  (e) => e.retryAfter,
+                  'backoff',
+                  const Duration(seconds: 8),
+                ),
+          ),
+        );
+        expect(server.pushCalls, before + 1);
+        expect(server.records, isEmpty);
+        expect(engine.quarantinedRows, 0);
+        expect(engine.oversizedRows, isEmpty);
+        expect(engine.pushSeq, 0);
+      }
+      server.pushFault = null;
+      await engine.sync();
+      expect(server.records, hasLength(2));
+    },
+  );
+
+  test(
+    'push splits at the UTF-8 request ceiling including its envelope',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+
+      for (var i = 1; i <= 2; i++) {
+        repo.createNote(
+          id: 'd0000000-0000-4000-8000-00000000000$i',
+          title: 'Unicode "quote" \\ snow 雪 😀',
+          body: jsonEncode([
+            {'insert': '${'雪' * 43_440}\n'},
+          ]),
+        );
+      }
+
+      await CloudSyncEngine(repo, server, nowMs: () => 1800000000000).sync();
+      expect(server.records, hasLength(2));
+      expect(server.pushBodySizes, hasLength(2));
+      expect(server.pushBodySizes, everyElement(lessThanOrEqualTo(256 * 1024)));
+    },
+  );
+
   test('local note pushes once and a second device pulls it', () async {
     final dbA = AppDatabase.open(null);
     final dbB = AppDatabase.open(null);
@@ -137,6 +342,115 @@ void main() {
       expect(db.getMeta('cloud.pull_seq'), '0');
       expect(repo.getRecord(row['id'] as String), isNull);
       expect(db.clock.last.millis, lessThan(future));
+    },
+  );
+
+  test(
+    'clock skew on push conflict stops without quarantining the row',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      const id = '00000000-0000-4000-8000-000000000004';
+      repo.createNote(id: id, title: 'base');
+      final engine = CloudSyncEngine(repo, server);
+      await engine.sync();
+
+      final current = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'local edit',
+        body: current.body,
+        base: current.contentVv,
+      );
+      final future =
+          DateTime.now().millisecondsSinceEpoch +
+          const Duration(days: 3).inMilliseconds;
+      final skewedRow = {
+        ...server.records['note:$id']!.row,
+        'title': 'skewed remote',
+        'contentHlc':
+            '${future.toRadixString(16).padLeft(12, '0')}0000-hostile',
+      };
+      server.beforeNextPush = () async {
+        server.records['note:$id'] = CloudRecord(
+          kind: 'note',
+          id: id,
+          rev: 2,
+          seq: ++server.seq,
+          digest: recordDigest(skewedRow),
+          row: skewedRow,
+        );
+      };
+
+      await expectLater(
+        engine.sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.message,
+            'message',
+            contains("This device's or another device's clock looks wrong"),
+          ),
+        ),
+      );
+      expect(engine.quarantinedRows, 0);
+      expect(repo.getNote(id)!.title, 'local edit');
+      expect(db.clock.last.millis, lessThan(future));
+    },
+  );
+
+  test(
+    'oversized edit replaces prior conflict issue on the same note',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      const id = '00000000-0000-4000-8000-000000000005';
+      repo.createNote(id: id, title: 'base');
+      final engine = CloudSyncEngine(repo, server);
+      await engine.sync();
+
+      final note = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'local conflict',
+        body: note.body,
+        base: note.contentVv,
+      );
+      server.pushFault = (rows) {
+        final existing = server.records['note:$id']!;
+        final row = {...existing.row, 'title': 'remote ${existing.rev + 1}'};
+        server.records['note:$id'] = CloudRecord(
+          kind: 'note',
+          id: id,
+          rev: existing.rev + 1,
+          seq: ++server.seq,
+          digest: recordDigest(row),
+          row: row,
+        );
+        return null;
+      };
+      await engine.sync();
+      expect(engine.quarantinedRows, 1);
+      expect(engine.oversizedRows, isEmpty);
+
+      server.pushFault = null;
+      final after = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'now oversized',
+        body: jsonEncode([
+          {'insert': '${'x' * (181 * 1024)}\n'},
+        ]),
+        base: after.contentVv,
+      );
+      await engine.sync();
+      expect(engine.oversizedRows, {'note:$id'});
+      expect(engine.quarantinedRows, 0);
     },
   );
 

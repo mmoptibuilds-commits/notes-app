@@ -18,11 +18,19 @@ class FakeCloudServer implements CloudApi {
   String createdAt = '2026-01-01T00:00:00.000Z';
   int seq = 0;
   int requestCount = 0;
+  int libraryCalls = 0, initCalls = 0;
   int headCalls = 0, changesCalls = 0, pushCalls = 0;
   int blobPutCalls = 0;
+  int? blobCheckCallsAtReady;
+  final pushBodySizes = <int>[];
+  final blobPutOffsets = <(String, int)>[];
+  final blobCheckCalls = <List<String>>[];
+  final recoveryCalls = <(String, int, String)>[];
+  final activeDeviceIds = <String>{};
   int? failAtRequest;
   int? failStatusAtRequest;
   String? failRetryAfter;
+  Duration? failNextChangesRetryAfter;
   bool dropNextPushResponse = false;
   bool duplicateChanges = false;
   bool reverseChanges = false;
@@ -32,7 +40,9 @@ class FakeCloudServer implements CloudApi {
   String refreshError = 'auth';
   Duration? refreshRetryAfter;
   Future<void> Function()? beforeNextPush;
+  CloudApiException? Function(List<CloudPushItem>)? pushFault;
   Future<void> Function()? beforeMarkReady;
+  Future<void> Function()? beforeNextChanges;
   Duration responseDelay = Duration.zero;
   final records = <String, CloudRecord>{};
   final blobs = <String, Uint8List>{};
@@ -73,6 +83,75 @@ class FakeCloudServer implements CloudApi {
             response.write(
               jsonEncode({'libraryId': libraryId, 'state': state, 'seq': seq}),
             );
+          }
+        } else if (request.uri.path == '/v1/library' &&
+            request.method == 'GET') {
+          if (state == 'empty') {
+            response.statusCode = HttpStatus.notFound;
+            response.write(jsonEncode(_error('library', 'No library')));
+          } else {
+            response.write(
+              jsonEncode({
+                'libraryId': libraryId,
+                'state': state,
+                'createdAt': createdAt,
+                'seq': seq,
+                'counts': {
+                  'notes': records.values.where((r) => r.kind == 'note').length,
+                  'folders': records.values
+                      .where((r) => r.kind == 'folder')
+                      .length,
+                  'blobs': blobs.length,
+                },
+                'uploaderDeviceId': uploaderDeviceId,
+              }),
+            );
+          }
+        } else if (request.uri.path == '/v1/library/init' &&
+            request.method == 'POST') {
+          if (request.headers.value(HttpHeaders.authorizationHeader) !=
+              'Bearer test-access') {
+            response.statusCode = HttpStatus.unauthorized;
+            response.write(jsonEncode(_error('auth', 'Sign in.')));
+          } else {
+            await utf8.decoder.bind(request).join();
+            initCalls++;
+            if (state == 'empty') {
+              state = 'uploading';
+              uploaderDeviceId = deviceId;
+              response.write(
+                jsonEncode({'libraryId': libraryId, 'deviceId': deviceId}),
+              );
+            } else {
+              response.statusCode = HttpStatus.conflict;
+              response.write(
+                jsonEncode({
+                  'error': 'exists',
+                  'library': {
+                    'libraryId': libraryId,
+                    'state': state,
+                    'seq': seq,
+                  },
+                }),
+              );
+            }
+          }
+        } else if (request.uri.path == '/v1/library/recover-upload' &&
+            request.method == 'POST') {
+          if (request.headers.value(HttpHeaders.authorizationHeader) !=
+              'Bearer test-access') {
+            response.statusCode = HttpStatus.unauthorized;
+            response.write(jsonEncode(_error('auth', 'Sign in.')));
+          } else {
+            final body = (jsonDecode(
+              await utf8.decoder.bind(request).join(),
+            ) as Map).cast<String, Object?>();
+            final recovered = await _recoverUpload(
+              body['libraryId'] as String,
+              body['expectedSeq'] as int,
+              body['previousUploaderDeviceId'] as String,
+            );
+            response.write(jsonEncode(recovered));
           }
         } else if (request.uri.path == '/v1/auth/refresh' &&
             request.method == 'POST') {
@@ -118,7 +197,10 @@ class FakeCloudServer implements CloudApi {
       } on CloudApiException catch (e) {
         response.statusCode = switch (e.kind) {
           CloudErrorKind.unauthorized => 401,
-          CloudErrorKind.conflict || CloudErrorKind.libraryMismatch => 409,
+          CloudErrorKind.libraryMissing => 404,
+          CloudErrorKind.conflict ||
+          CloudErrorKind.libraryMismatch ||
+          CloudErrorKind.libraryUploading => 409,
           CloudErrorKind.rateLimited => 429,
           CloudErrorKind.server => 503,
           _ => 500,
@@ -129,7 +211,28 @@ class FakeCloudServer implements CloudApi {
             '${e.retryAfter!.inSeconds}',
           );
         }
-        response.write(jsonEncode(_error('injected', e.message)));
+        final errorCode = switch (e.kind) {
+          CloudErrorKind.libraryMismatch ||
+          CloudErrorKind.libraryMissing ||
+          CloudErrorKind.libraryUploading => 'library',
+          CloudErrorKind.conflict => 'conflict',
+          CloudErrorKind.unauthorized => 'auth',
+          _ => 'injected',
+        };
+        final errorMessage = switch ((e.kind, request.uri.path)) {
+          (CloudErrorKind.libraryMissing, _) => 'No library',
+          (CloudErrorKind.libraryMismatch, '/v1/push') => 'Wrong library',
+          (CloudErrorKind.libraryUploading, '/v1/push') =>
+            'Library is uploading',
+          (CloudErrorKind.libraryUploading, '/v1/library/ready') =>
+            'Library unavailable',
+          (CloudErrorKind.libraryUploading, '/v1/library/recover-upload') =>
+            'Upload recovery unavailable',
+          (CloudErrorKind.libraryUploading, _) =>
+            'Only the uploader can upload during initialization',
+          _ => e.message,
+        };
+        response.write(jsonEncode(_error(errorCode, errorMessage)));
       }
       await response.close();
     });
@@ -139,6 +242,13 @@ class FakeCloudServer implements CloudApi {
   Future<void> closeHttpServer() async {
     await _httpServer?.close(force: true);
     _httpServer = null;
+  }
+
+  void seedPartialBlob(String hash, Uint8List data, String mime, int size) {
+    _blobParts[hash] = Uint8List.fromList(data);
+    _blobMimes[hash] = mime;
+    _blobSizes[hash] = size;
+    partialBlobs[hash] = data.length;
   }
 
   Future<void> _before() async {
@@ -218,12 +328,23 @@ class FakeCloudServer implements CloudApi {
   Future<Map<String, Object?>> head() async {
     headCalls++;
     await _before();
-    return {'libraryId': libraryId, 'state': state, 'seq': seq};
+    return {
+      'libraryId': state == 'empty' ? null : libraryId,
+      'state': state,
+      'seq': seq,
+    };
   }
 
   @override
   Future<CloudLibraryInfo> library() async {
+    libraryCalls++;
     await _before();
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'No library',
+      );
+    }
     return CloudLibraryInfo(
       libraryId: libraryId,
       state: state,
@@ -238,8 +359,15 @@ class FakeCloudServer implements CloudApi {
 
   @override
   Future<Map<String, Object?>> initLibrary() async {
+    initCalls++;
     await _before();
     if (state != 'empty') {
+      if (state == 'uploading') {
+        throw const CloudApiException(
+          CloudErrorKind.libraryUploading,
+          'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
+        );
+      }
       throw const CloudApiException(
         CloudErrorKind.conflict,
         'Cloud library already exists.',
@@ -251,17 +379,84 @@ class FakeCloudServer implements CloudApi {
   }
 
   @override
+  Future<Map<String, Object?>> recoverUpload(
+    String id,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    await _before();
+    return _recoverUpload(id, expectedSeq, previousUploaderDeviceId);
+  }
+
+  Future<Map<String, Object?>> _recoverUpload(
+    String id,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    recoveryCalls.add((id, expectedSeq, previousUploaderDeviceId));
+    final transferring =
+        uploaderDeviceId == previousUploaderDeviceId &&
+        !activeDeviceIds.contains(previousUploaderDeviceId);
+    final replaying =
+        uploaderDeviceId == deviceId &&
+        !activeDeviceIds.contains(previousUploaderDeviceId);
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'No library',
+      );
+    }
+    if (id != libraryId) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMismatch,
+        'Wrong library.',
+      );
+    }
+    if (state != 'uploading' || expectedSeq != seq) {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
+        'The cloud upload changed.',
+      );
+    }
+    if (!transferring && !replaying) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryUploading,
+        'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
+      );
+    }
+    uploaderDeviceId = deviceId;
+    return {'libraryId': libraryId, 'deviceId': deviceId};
+  }
+
+  @override
   Future<void> markReady(String id) async {
     await _before();
     await beforeMarkReady?.call();
-    if (id != libraryId ||
-        uploaderDeviceId != deviceId ||
-        state != 'uploading') {
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'No library',
+      );
+    }
+    if (id != libraryId) {
       throw const CloudApiException(
         CloudErrorKind.libraryMismatch,
+        'Wrong library.',
+      );
+    }
+    if (state == 'uploading' && uploaderDeviceId != deviceId) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryUploading,
+        'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
+      );
+    }
+    if (uploaderDeviceId != deviceId || state != 'uploading') {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
         'Cloud library is unavailable.',
       );
     }
+    blobCheckCallsAtReady = blobCheckCalls.length;
     state = 'ready';
   }
 
@@ -274,6 +469,23 @@ class FakeCloudServer implements CloudApi {
   }) async {
     changesCalls++;
     await _before();
+    final beforeChanges = beforeNextChanges;
+    beforeNextChanges = null;
+    if (beforeChanges != null) await beforeChanges();
+    if (failNextChangesRetryAfter case final retryAfter?) {
+      failNextChangesRetryAfter = null;
+      throw CloudApiException(
+        CloudErrorKind.rateLimited,
+        'Injected changes failure.',
+        retryAfter: retryAfter,
+      );
+    }
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'No library',
+      );
+    }
     if (id != libraryId) {
       throw const CloudApiException(
         CloudErrorKind.libraryMismatch,
@@ -327,11 +539,33 @@ class FakeCloudServer implements CloudApi {
     List<CloudPushItem> incoming,
   ) async {
     pushCalls++;
+    final size = utf8
+        .encode(
+          jsonEncode({
+            'libraryId': id,
+            'batchId': batchId,
+            'rows': [for (final row in incoming) row.toJson()],
+          }),
+        )
+        .length;
+    pushBodySizes.add(size);
+    if (incoming.length > 50 || size > 256 * 1024) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Batch too large.',
+      );
+    }
     await _before();
     final hook = beforeNextPush;
     beforeNextPush = null;
     if (hook != null) await hook();
     return _locked(() async {
+      if (state == 'empty') {
+        throw const CloudApiException(
+          CloudErrorKind.libraryMissing,
+          'No library',
+        );
+      }
       if (id != libraryId) {
         throw const CloudApiException(
           CloudErrorKind.libraryMismatch,
@@ -340,10 +574,11 @@ class FakeCloudServer implements CloudApi {
       }
       if (state == 'uploading' && uploaderDeviceId != deviceId) {
         throw const CloudApiException(
-          CloudErrorKind.conflict,
-          'Library is uploading.',
+          CloudErrorKind.libraryUploading,
+          'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
         );
       }
+      if (pushFault?.call(incoming) case final failure?) throw failure;
       final keys = <String>{};
       final conflicts = <Map<String, Object?>>[];
       for (final item in incoming) {
@@ -428,6 +663,7 @@ class FakeCloudServer implements CloudApi {
     List<String> hashes,
   ) async {
     await _before();
+    blobCheckCalls.add(List.of(hashes));
     if (hashes.length > 100) {
       throw const CloudApiException(
         CloudErrorKind.malformed,
@@ -455,7 +691,14 @@ class FakeCloudServer implements CloudApi {
     Uint8List data,
   ) async {
     blobPutCalls++;
+    blobPutOffsets.add((hash, offset));
     await _before();
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'No library',
+      );
+    }
     if (size < 0 ||
         size > 20 * 1024 * 1024 ||
         data.length > 96 * 1024 ||
@@ -468,8 +711,8 @@ class FakeCloudServer implements CloudApi {
     }
     if (state == 'uploading' && uploaderDeviceId != deviceId) {
       throw const CloudApiException(
-        CloudErrorKind.conflict,
-        'Library is uploading.',
+        CloudErrorKind.libraryUploading,
+        'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
       );
     }
     final existing = blobs[hash] ?? _blobParts[hash] ?? Uint8List(0);

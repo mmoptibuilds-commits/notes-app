@@ -9,6 +9,117 @@ import 'fake_http_client.dart';
 
 void main() {
   test(
+    'push writes exactly the measured UTF-8 bytes and rejects one byte over',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final bodies = <List<int>>[];
+      server.listen((request) async {
+        bodies.add(await request.expand((chunk) => chunk).toList());
+        request.response
+          ..headers.contentType = ContentType.json
+          ..write('{"results":[]}');
+        await request.response.close();
+      });
+      final api = HttpCloudApi(
+        baseUrl: Uri(scheme: 'http', host: '127.0.0.1', port: server.port),
+        sessions: MemoryCloudSessionStore(),
+      );
+      addTearDown(api.close);
+      const library = '11111111-1111-4111-8111-111111111111';
+      const batchId = 'device " \\ 雪 😀 -1800000000000-12345678';
+      final items = [
+        CloudPushItem(
+          'note',
+          '11111111-1111-4111-8111-111111111112',
+          2147483646,
+          'a' * 64,
+          {'title': 'escaped " \\ \t\n 😀', 'body': '雪' * 41000},
+        ),
+        CloudPushItem(
+          'note',
+          '11111111-1111-4111-8111-111111111113',
+          0,
+          'b' * 64,
+          {'body': '雪' * 41000},
+        ),
+      ];
+      List<int> encode() => utf8.encode(
+        jsonEncode({
+          'libraryId': library,
+          'batchId': batchId,
+          'rows': [for (final item in items) item.toJson()],
+        }),
+      );
+      final padding = cloudMaxRequestBytes - encode().length;
+      items.last.row['body'] = '${items.last.row['body']}${'x' * padding}';
+      final expected = encode();
+      expect(expected, hasLength(cloudMaxRequestBytes));
+      await api.push(library, batchId, items);
+      expect(bodies.single, orderedEquals(expected));
+
+      items.last.row['body'] = '${items.last.row['body']}x';
+      await expectLater(
+        api.push(library, batchId, items),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.malformed,
+          ),
+        ),
+      );
+      expect(bodies, hasLength(1));
+    },
+  );
+
+  test(
+    'only a Worker push row error is classified as a row rejection',
+    () async {
+      Future<CloudErrorKind> pushError(int status, String body) async {
+        final api = HttpCloudApi(
+          baseUrl: Uri.parse('https://worker.example.invalid'),
+          sessions: MemoryCloudSessionStore(),
+          client: ScriptedHttpClient((_, _) => (status: status, body: body)),
+        );
+        try {
+          await api.push('library', 'batch', const []);
+          fail('Expected a push error');
+        } on CloudApiException catch (e) {
+          return e.kind;
+        } finally {
+          api.close();
+        }
+      }
+
+      expect(
+        await pushError(413, '{"error":"row_too_large"}'),
+        CloudErrorKind.pushRowTooLarge,
+      );
+      expect(
+        await pushError(413, '{"error":"too_large"}'),
+        CloudErrorKind.malformed,
+      );
+      expect(
+        await pushError(400, '{"error":"input","message":"Invalid record"}'),
+        CloudErrorKind.pushRowRejected,
+      );
+      expect(
+        await pushError(400, '{"error":"input","message":"Invalid batch"}'),
+        CloudErrorKind.malformed,
+      );
+      expect(
+        await pushError(429, '{"error":"row_too_large"}'),
+        CloudErrorKind.rateLimited,
+      );
+      expect(
+        await pushError(409, '{"error":"conflict","conflicts":[{}, null]}'),
+        CloudErrorKind.malformed,
+      );
+    },
+  );
+
+  test(
     'HTTP client talks to a loopback server and sends the stored bearer',
     () async {
       final server = FakeCloudServer();
@@ -27,6 +138,70 @@ void main() {
       expect((await api.head())['libraryId'], 'test-library');
     },
   );
+
+  test(
+    'upload recovery sends the expected library revision and old owner',
+    () async {
+      final server = FakeCloudServer(deviceId: 'new-device')
+        ..libraryId = 'library-id'
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'old-device'
+        ..seq = 7;
+      final url = await server.startHttpServer();
+      addTearDown(server.closeHttpServer);
+      final sessions = MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'new-device',
+          access: 'test-access',
+          accessExp: 9999999999,
+          refresh: 'test-refresh',
+        );
+      final api = HttpCloudApi(baseUrl: url, sessions: sessions);
+      addTearDown(api.close);
+
+      final result = await api.recoverUpload('library-id', 7, 'old-device');
+
+      expect(result, {'libraryId': 'library-id', 'deviceId': 'new-device'});
+      expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
+      expect(server.uploaderDeviceId, 'new-device');
+    },
+  );
+
+  test('an active previous uploader is classified as uploading', () async {
+    final server = FakeCloudServer(deviceId: 'new-device')
+      ..libraryId = 'library-id'
+      ..state = 'uploading'
+      ..uploaderDeviceId = 'old-device'
+      ..seq = 7
+      ..activeDeviceIds.add('old-device');
+    final url = await server.startHttpServer();
+    addTearDown(server.closeHttpServer);
+    final sessions = MemoryCloudSessionStore()
+      ..session = const CloudSession(
+        deviceId: 'new-device',
+        access: 'test-access',
+        accessExp: 9999999999,
+        refresh: 'test-refresh',
+      );
+    final api = HttpCloudApi(baseUrl: url, sessions: sessions);
+    addTearDown(api.close);
+
+    await expectLater(
+      api.recoverUpload('library-id', 7, 'old-device'),
+      throwsA(
+        isA<CloudApiException>()
+            .having((e) => e.kind, 'kind', CloudErrorKind.libraryUploading)
+            .having(
+              (e) => e.message,
+              'message',
+              contains('being re-uploaded by another device'),
+            ),
+      ),
+    );
+    expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
+    expect(server.uploaderDeviceId, 'old-device');
+    expect(server.state, 'uploading');
+  });
 
   test('an authenticated POST with a body carries its bearer header', () async {
     // Regression: the authorization header used to be set after the body was
@@ -61,11 +236,16 @@ void main() {
   });
 
   test(
-    'an empty library response is not found only on GET /v1/library',
+    'an empty library response is classified as missing on library routes',
     () async {
       const workerBody = '{"error":"library","message":"No library"}';
 
-      HttpCloudApi apiFor(int status, String body, {bool signedIn = true}) {
+      HttpCloudApi apiFor(
+        int status,
+        String body, {
+        bool signedIn = true,
+        String? libraryBody,
+      }) {
         final sessions = MemoryCloudSessionStore();
         if (signedIn) {
           sessions.session = const CloudSession(
@@ -78,9 +258,12 @@ void main() {
         final api = HttpCloudApi(
           baseUrl: Uri.parse('https://worker.example.invalid'),
           sessions: sessions,
-          client: ScriptedHttpClient(
-            (method, uri) => (status: status, body: body),
-          ),
+          client: ScriptedHttpClient((method, uri) {
+            if (uri.path == '/v1/library' && libraryBody != null) {
+              return (status: 200, body: libraryBody);
+            }
+            return (status: status, body: body);
+          }),
         );
         addTearDown(api.close);
         return api;
@@ -93,7 +276,7 @@ void main() {
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
-            CloudErrorKind.notFound,
+            CloudErrorKind.libraryMissing,
           ),
         ),
       );
@@ -105,19 +288,55 @@ void main() {
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
-            CloudErrorKind.libraryMismatch,
+            CloudErrorKind.libraryMissing,
           ),
         ),
       );
 
-      final wrongLibrary = apiFor(409, '{"error":"library"}');
+      final wrongLibrary = apiFor(
+        409,
+        '{"error":"library","message":"Wrong library"}',
+        libraryBody: '{"libraryId":"replacement-library","state":"ready","createdAt":"2026-01-01T00:00:00Z","seq":1,"counts":{"notes":0,"folders":0,"blobs":0},"uploaderDeviceId":"owner"}',
+      );
       await expectLater(
-        wrongLibrary.library(),
+        wrongLibrary.push('library-id', 'batch-id', const []),
         throwsA(
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
             CloudErrorKind.libraryMismatch,
+          ),
+        ),
+      );
+
+      final uploadingLibrary = apiFor(
+        409,
+        '{"error":"library","message":"Library is uploading"}',
+      );
+      await expectLater(
+        uploadingLibrary.push('library-id', 'batch-id', const []),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.libraryUploading)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('being re-uploaded by another device'),
+              ),
+        ),
+      );
+
+      final otherLibraryError = apiFor(
+        409,
+        '{"error":"library","message":"Library unavailable"}',
+      );
+      await expectLater(
+        otherLibraryError.push('library-id', 'batch-id', const []),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.conflict,
           ),
         ),
       );

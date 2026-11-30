@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../core/ids.dart';
 import '../../core/version_vector.dart';
 import '../../data/models.dart';
 import '../../data/note_repository.dart';
@@ -28,15 +29,67 @@ class CloudSyncEngine {
   bool applyingRemote = false;
   CloudSyncProgress progress = const CloudSyncProgress();
   final Set<String> unavailableBlobs = {};
-  final Set<String> oversizedRows = {};
   final Set<String> oversizedAttachments = {};
+  final _readyBlobs = <String>{};
+
+  static const _issuePrefix = 'cloud.push_issue.';
+  static const _oversized = 'oversized';
+  static const _incompatible = 'incompatible';
+
+  Set<String> get oversizedRows => {
+    for (final row in repo.db.select(
+      "SELECT key FROM local_meta WHERE key GLOB '$_issuePrefix*' AND value=?",
+      [_oversized],
+    ))
+      (row['key'] as String).substring(_issuePrefix.length),
+  };
+
   int get quarantinedRows =>
       repo.db
               .select(
-                "SELECT count(*) AS n FROM quarantine WHERE peer_id='cloud'",
+                """SELECT
+          (SELECT count(*) FROM quarantine WHERE peer_id='cloud') +
+          (SELECT count(*) FROM local_meta
+           WHERE key GLOB '$_issuePrefix*' AND value<>?) AS n""",
+                [_oversized],
               )
-              .first['n']
+              .single['n']
           as int;
+
+  void _retainPushIssue(CloudPushItem item, String issue) {
+    final key = '$_issuePrefix${item.kind}:${item.id}';
+    if (repo.db.getMeta(key) != issue) repo.db.setMeta(key, issue);
+  }
+
+  // Called in the same transaction that records the accepted revision/digest.
+  void _clearPushIssue(CloudPushItem item) => repo.db.execute(
+    'DELETE FROM local_meta WHERE key=?',
+    ['$_issuePrefix${item.kind}:${item.id}'],
+  );
+
+  /// The original stays in the repository and is picked up again from its
+  /// current local sequence. Regular sync and first upload use the same rules.
+  bool deferIncompatiblePush(CloudPushItem item) {
+    final issue = _pushIssue(item);
+    if (issue == null) return false;
+    repo.db.transaction(() => _retainPushIssue(item, issue));
+    return true;
+  }
+
+  String? _pushIssue(CloudPushItem item) {
+    if (!isCloudV1Id(item.id) ||
+        item.baseRev < 0 ||
+        item.baseRev >= 2147483647 ||
+        !_isV1Json(item.row)) {
+      return _incompatible;
+    }
+    for (final field in ['folderId', 'conflictOf']) {
+      final ref = item.row[field] as String?;
+      if (ref != null && !isCloudV1Id(ref)) return _incompatible;
+    }
+    return cloudJsonSize(item.row) > cloudMaxPushRowBytes ? _oversized : null;
+  }
+
   bool _cancelled = false;
 
   void cancel() => _cancelled = true;
@@ -57,154 +110,141 @@ class CloudSyncEngine {
 
   Future<void> sync() async {
     _checkActive();
-    unavailableBlobs.clear();
-    oversizedAttachments.clear();
     final library = libraryId;
     if (library == null) {
       throw const CloudApiException(
-        CloudErrorKind.notFound,
+        CloudErrorKind.libraryMissing,
         'No cloud library is linked.',
       );
     }
-    for (var round = 0; round < 5; round++) {
+    final conflicts = <(String, String), int>{};
+    final deferred = <(String, String)>{};
+    do {
       await _pull(library);
       await _syncBlobs();
-      try {
-        await _push(library);
-        return;
-      } on CloudApiException catch (e) {
-        if (e.kind != CloudErrorKind.conflict) rethrow;
-        if (round == 4) {
-          throw const CloudApiException(
-            CloudErrorKind.conflict,
-            'Cloud sync could not converge after 5 conflict rounds.',
-          );
+    } while (!await _push(library, conflicts, deferred));
+  }
+
+  Future<void> _syncBlobs() async {
+    _readyBlobs.clear();
+    unavailableBlobs.clear();
+    oversizedAttachments.clear();
+    var downloadedBytes = 0;
+    final candidates = repo.cloudAttachmentMetadata().where((local) {
+      if (!_blobHash.hasMatch(local.hash) || local.hash.length != 64) {
+        unavailableBlobs.add(local.hash);
+        return false;
+      }
+      if (local.size > 20 * 1024 * 1024) {
+        oversizedAttachments.add(local.hash);
+        return false;
+      }
+      return true;
+    }).toList();
+    for (var i = 0; i < candidates.length; i += 100) {
+      final group = candidates.skip(i).take(100).toList();
+      final state = await api.checkBlobs([
+        for (final local in group) local.hash,
+      ]);
+      _checkActive();
+      for (final local in group) {
+        final hash = local.hash;
+        final needsUpload =
+            state.missing.contains(hash) || state.partial.containsKey(hash);
+        try {
+          if (needsUpload && local.hasData) {
+            await _uploadBlob(
+              hash,
+              local.mime,
+              local.size,
+              state.partial[hash],
+            );
+          } else if (needsUpload) {
+            unavailableBlobs.add(hash);
+            continue;
+          } else if (!local.hasData) {
+            downloadedBytes += await _downloadBlob(hash, downloadedBytes);
+          }
+          _readyBlobs.add(hash);
+        } on CloudApiException catch (e) {
+          _checkActive();
+          if (e.kind != CloudErrorKind.notFound &&
+              e.kind != CloudErrorKind.malformed) {
+            rethrow;
+          }
+          unavailableBlobs.add(hash);
+        } on FormatException {
+          unavailableBlobs.add(hash);
         }
-        // A push conflict is itself a change feed response. Applying those
-        // rows avoids waiting for a possibly stale head cursor.
-        await _applyConflictRows(library, e.currentRows);
       }
     }
   }
 
-  Future<void> _syncBlobs() async {
-    var downloadedBytes = 0;
-    final hashes = [
-      for (final row in repo.db.select(
-        'SELECT hash FROM attachments ORDER BY hash',
-      ))
-        row['hash'] as String,
-    ];
-    for (var i = 0; i < hashes.length; i += 100) {
-      final group = hashes.skip(i).take(100).toList();
-      late final ({Set<String> missing, Map<String, int> partial}) state;
-      try {
-        state = await api.checkBlobs(group);
-        _checkActive();
-      } on CloudApiException {
-        _checkActive();
-        unavailableBlobs.addAll(group);
-        continue;
-      }
-      for (final hash in group) {
-        final local = repo.db.select(
-          'SELECT mime,size,data FROM attachments WHERE hash=?',
-          [hash],
-        ).first;
-        final data = local['data'] as Uint8List?;
-        if ((local['size'] as int) > 20 * 1024 * 1024) {
-          oversizedAttachments.add(hash);
-          continue;
-        }
-        if (data != null &&
-            (state.missing.contains(hash) || state.partial.containsKey(hash))) {
-          var offset = state.partial[hash] ?? 0;
-          try {
-            while (offset < data.length) {
-              final end = (offset + 96 * 1024).clamp(0, data.length);
-              final next = await api.putBlobChunk(
-                hash,
-                offset,
-                data.length,
-                local['mime'] as String,
-                Uint8List.fromList(data.sublist(offset, end)),
-              );
-              _checkActive();
-              if (next <= offset && next < data.length) {
-                throw const CloudApiException(
-                  CloudErrorKind.malformed,
-                  'Attachment upload did not advance.',
-                );
-              }
-              if (next > data.length) {
-                throw const CloudApiException(
-                  CloudErrorKind.malformed,
-                  'Attachment upload offset is invalid.',
-                );
-              }
-              offset = next;
-            }
-          } on CloudApiException {
-            _checkActive();
-            unavailableBlobs.add(hash);
-          }
-        }
-      }
+  Future<void> _uploadBlob(
+    String hash,
+    String mime,
+    int size,
+    int? partial,
+  ) async {
+    final data = repo.attachmentBytes(hash);
+    var offset = partial ?? 0;
+    if (data == null ||
+        data.length != size ||
+        sha256Hex(data) != hash ||
+        offset < 0 ||
+        (partial != null && offset >= size)) {
+      throw const FormatException('Invalid local attachment or upload offset.');
     }
-    // Placeholders are created from note embeds. A missing remote blob is
-    // tolerated; a present blob is assembled and hash-checked before storage.
-    for (final hash in repo.missingAttachments()) {
-      try {
-        var offset = 0;
-        int? size;
-        String? mime;
-        final builder = BytesBuilder();
-        var complete = false;
-        while (!complete) {
-          final part = await api.getBlobChunk(hash, offset);
-          _checkActive();
-          size ??= part.size;
-          mime ??= part.mime;
-          if (size != part.size ||
-              part.offset != offset ||
-              part.data.isEmpty && !part.complete ||
-              size < 0 ||
-              size > 20 * 1024 * 1024 ||
-              part.data.length > size - offset ||
-              downloadedBytes + part.data.length > 200 * 1024 * 1024) {
-            throw const CloudApiException(
-              CloudErrorKind.malformed,
-              'Cloud attachment data is malformed.',
-            );
-          }
-          builder.add(part.data);
-          offset += part.data.length;
-          downloadedBytes += part.data.length;
-          complete = part.complete;
-        }
-        if (offset != size) {
-          throw const CloudApiException(
-            CloudErrorKind.malformed,
-            'Cloud attachment length does not match.',
-          );
-        }
-        applyingRemote = true;
-        try {
-          repo.storeCloudAttachment(hash, mime!, builder.takeBytes());
-        } finally {
-          applyingRemote = false;
-        }
-      } on CloudApiException catch (e) {
-        if (e.kind == CloudErrorKind.notFound ||
-            e.kind == CloudErrorKind.malformed) {
-          unavailableBlobs.add(hash);
-        } else {
-          rethrow;
-        }
-      } on FormatException {
-        unavailableBlobs.add(hash);
+    do {
+      final end = (offset + 96 * 1024).clamp(0, size);
+      final next = await api.putBlobChunk(
+        hash,
+        offset,
+        size,
+        mime,
+        Uint8List.sublistView(data, offset, end),
+      );
+      _checkActive();
+      if ((next <= offset && next < size) || next > size) {
+        throw const FormatException('Attachment upload offset is invalid.');
       }
+      offset = next;
+    } while (offset < size);
+  }
+
+  Future<int> _downloadBlob(String hash, int alreadyDownloaded) async {
+    var offset = 0;
+    int? size;
+    String? mime;
+    final builder = BytesBuilder();
+    while (true) {
+      final part = await api.getBlobChunk(hash, offset);
+      _checkActive();
+      size ??= part.size;
+      mime ??= part.mime;
+      if (size != part.size ||
+          part.offset != offset ||
+          part.data.isEmpty && !part.complete ||
+          size < 0 ||
+          size > 20 * 1024 * 1024 ||
+          part.data.length > size - offset ||
+          alreadyDownloaded + offset + part.data.length > 200 * 1024 * 1024) {
+        throw const FormatException('Cloud attachment data is malformed.');
+      }
+      builder.add(part.data);
+      offset += part.data.length;
+      if (part.complete) break;
     }
+    if (offset != size) {
+      throw const FormatException('Cloud attachment length does not match.');
+    }
+    applyingRemote = true;
+    try {
+      repo.storeCloudAttachment(hash, mime, builder.takeBytes());
+    } finally {
+      applyingRemote = false;
+    }
+    return offset;
   }
 
   Future<void> _pull(String library) async {
@@ -220,8 +260,13 @@ class CloudSyncEngine {
       }
       final page = await api.changes(library, cursor);
       _checkActive();
-      if (page.libraryId != library ||
-          page.next < cursor ||
+      if (page.libraryId != library) {
+        throw const CloudApiException(
+          CloudErrorKind.libraryMismatch,
+          'The linked cloud library has changed.',
+        );
+      }
+      if (page.next < cursor ||
           page.rows.length > 100 ||
           page.head < cursor ||
           page.head < page.next) {
@@ -258,36 +303,16 @@ class CloudSyncEngine {
             try {
               repo.db.savepoint(() => _apply(remote));
             } on ClockSkewException {
-              throw const CloudApiException(
-                CloudErrorKind.malformed,
-                "This device's or another device's clock looks wrong. Cloud sync stopped.",
-              );
-            } on Object catch (e) {
+              throw _clockError;
+            } on FormatException catch (e) {
+              failure = e;
+            } on TypeError catch (e) {
               failure = e;
             }
-            _deleteQuarantineFor(remote);
-            if (failure != null) {
-              final raw = jsonEncode(remote.toJson());
-              if (quarantinedRows >= 100 ||
-                  utf8.encode(raw).length > 256 * 1024) {
-                // Roll back the page, including any replacements, so a later
-                // pull can replay it without losing an acknowledged edit.
-                throw const CloudApiException(
-                  CloudErrorKind.malformed,
-                  'Cloud sync could not retain another unreadable record. '
-                  'The page will be retried. Check for a Notes update.',
-                );
-              }
-              repo.db.execute(
-                'INSERT INTO quarantine(peer_id,kind,received_at,reason,raw) VALUES(?,?,?,?,?)',
-                [
-                  'cloud',
-                  remote.kind,
-                  _now(),
-                  failure.runtimeType.toString(),
-                  raw,
-                ],
-              );
+            if (failure == null) {
+              _deleteQuarantineFor(remote);
+            } else {
+              _retainRemoteIssue(remote.toJson(), failure);
             }
             cursor = remote.seq;
           }
@@ -301,126 +326,201 @@ class CloudSyncEngine {
     }
   }
 
+  static const _clockError = CloudApiException(
+    CloudErrorKind.malformed,
+    "This device's or another device's clock looks wrong. Cloud sync stopped.",
+  );
+
   void _retryQuarantine() {
     final rows = repo.db.select(
-      "SELECT id,raw FROM quarantine WHERE peer_id='cloud' ORDER BY id",
+      "SELECT raw FROM quarantine WHERE peer_id='cloud' ORDER BY id",
     );
-    for (final entry in rows) {
-      try {
-        final decoded = jsonDecode(entry['raw'] as String);
-        if (decoded is! Map) continue;
-        final remote = CloudRecord.fromJson(decoded.cast<String, Object?>());
-        applyingRemote = true;
+    applyingRemote = true;
+    try {
+      for (final entry in rows) {
         try {
+          final decoded = jsonDecode(entry['raw'] as String);
+          if (decoded is! Map<String, Object?>) continue;
+          final remote = CloudRecord.fromJson(decoded);
           repo.db.transaction(() {
             _apply(remote);
-            repo.db.execute('DELETE FROM quarantine WHERE id=?', [entry['id']]);
+            _deleteQuarantineFor(remote);
           });
-        } finally {
-          applyingRemote = false;
+        } on ClockSkewException {
+          throw _clockError;
+        } on FormatException {
+          // Retain the evidence for a later retry.
+        } on TypeError {
+          // A row written by a different client may have unreadable fields.
         }
-      } on Object {
-        // Keep malformed rows for a later pull retry.
       }
+    } finally {
+      applyingRemote = false;
     }
   }
 
   void _deleteQuarantineFor(CloudRecord remote) {
-    if (!_isUuid(remote.id)) return;
-    for (final old in repo.db.select(
-      "SELECT id,raw FROM quarantine WHERE peer_id='cloud' AND kind=?",
-      [remote.kind],
-    )) {
-      try {
-        final decoded = jsonDecode(old['raw'] as String);
-        if (decoded is Map &&
-            decoded['id'] == remote.id &&
-            decoded['seq'] is int &&
-            (decoded['seq'] as int) <= remote.seq) {
-          repo.db.execute('DELETE FROM quarantine WHERE id=?', [old['id']]);
-        }
-      } on FormatException {
-        // An unreadable quarantine item has no reliable record identity.
-      }
-    }
+    repo.db.execute(
+      r"""DELETE FROM quarantine WHERE peer_id='cloud' AND kind=? AND
+         CASE WHEN json_valid(raw) THEN
+           json_extract(raw,'$.id')=? AND
+           (typeof(json_extract(raw,'$.seq'))!='integer' OR json_extract(raw,'$.seq')<=?)
+         ELSE 0 END""",
+      [remote.kind, remote.id, remote.seq],
+    );
   }
 
-  Future<void> _applyConflictRows(
-    String library,
-    List<Map<String, Object?>> rows,
-  ) async {
-    if (rows.isEmpty || rows.length > 50) {
+  void _retainRemoteIssue(Map<String, Object?> evidence, Object failure) {
+    final raw = jsonEncode(evidence);
+    final kind = evidence['kind'] as String;
+    if (repo.db.select(
+      "SELECT 1 FROM quarantine WHERE peer_id='cloud' AND kind=? AND raw=?",
+      [kind, raw],
+    ).isNotEmpty) {
+      return;
+    }
+    final remote = CloudRecord.fromJson(evidence);
+    if (isCloudV1Id(remote.id) && remote.seq > 0) {
+      _deleteQuarantineFor(remote);
+    }
+    final count =
+        repo.db
+                .select(
+                  "SELECT count(*) AS n FROM quarantine WHERE peer_id='cloud'",
+                )
+                .single['n']
+            as int;
+    if (count >= 100 || utf8.encode(raw).length > cloudMaxRequestBytes) {
       throw const CloudApiException(
         CloudErrorKind.malformed,
-        'Cloud returned an invalid conflict response.',
+        'Cloud sync could not retain another unreadable record. '
+        'The page will be retried. Check for a Notes update.',
       );
     }
-    final parsed = <CloudRecord>[];
-    final missing = <(String, String)>[];
+    repo.db.execute(
+      'INSERT INTO quarantine(peer_id,kind,received_at,reason,raw) VALUES(?,?,?,?,?)',
+      ['cloud', kind, _now(), failure.runtimeType.toString(), raw],
+    );
+  }
+
+  Set<(String, String)> _unreadableRecords() => {
+    for (final row in repo.db.select(r"""SELECT kind, CASE WHEN json_valid(raw)
+          THEN json_extract(raw,'$.id') END AS record_id
+         FROM quarantine WHERE peer_id='cloud'"""))
+      if (row['record_id'] case final String id) (row['kind'] as String, id),
+  };
+
+  Future<void> _applyConflicts(
+    String library,
+    List<CloudPushItem> sent,
+    List<Map<String, Object?>> rows,
+    Map<(String, String), int> attempts,
+    Set<(String, String)> deferred,
+  ) async {
+    const invalid = CloudApiException(
+      CloudErrorKind.malformed,
+      'Cloud returned an invalid conflict response.',
+    );
+    if (rows.isEmpty || rows.length > sent.length) throw invalid;
+    final sentByKey = {for (final item in sent) (item.kind, item.id): item};
+    final keys = <(String, String)>[];
+    final seen = <(String, String)>{};
     for (final row in rows) {
-      if (row['missing'] == true) {
-        final kind = row['kind'];
-        final id = row['id'];
-        if ((kind != 'note' && kind != 'folder') ||
-            id is! String ||
-            !_isUuid(id)) {
-          throw const CloudApiException(
-            CloudErrorKind.malformed,
-            'Cloud returned an invalid missing-record conflict.',
-          );
-        }
-        missing.add((kind as String, id));
-        continue;
-      }
-      parsed.add(CloudRecord.fromJson(row));
+      final kind = row['kind'];
+      final id = row['id'];
+      if (kind is! String || id is! String) throw invalid;
+      final key = (kind, id);
+      if (!sentByKey.containsKey(key) || !seen.add(key)) throw invalid;
+      keys.add(key);
     }
     final head = await api.head();
     _checkActive();
+    if (head['libraryId'] == null) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'The linked cloud library is missing.',
+      );
+    }
     if (head['libraryId'] != library) {
       throw const CloudApiException(
         CloudErrorKind.libraryMismatch,
         'Cloud library changed.',
       );
     }
-    repo.db.transaction(() {
-      // A nonzero base revision with no current server row means the server
-      // lost/deleted the row. Forget only its server revision so the next
-      // round retries the still-local record as a fresh insert (baseRev 0).
-      for (final (kind, id) in missing) {
-        repo.db.execute('DELETE FROM cloud_notes WHERE kind=? AND id=?', [
-          kind,
-          id,
-        ]);
-      }
-      for (final remote in parsed) {
+    applyingRemote = true;
+    try {
+      repo.db.transaction(() {
+        // Roll back earlier merges and missing-row resets when a member
+        // cannot be applied. Retain the failed input outside the savepoint.
+        var index = 0;
         try {
-          repo.db.savepoint(() => _apply(remote));
+          repo.db.savepoint(() {
+            for (final row in rows) {
+              final (kind, id) = keys[index];
+              if (row['missing'] == true) {
+                repo.db.execute(
+                  'DELETE FROM cloud_notes WHERE kind=? AND id=?',
+                  [kind, id],
+                );
+              } else {
+                final remote = CloudRecord.fromJson(row);
+                _apply(remote);
+                _deleteQuarantineFor(remote);
+              }
+              index++;
+            }
+          });
         } on ClockSkewException {
-          throw const CloudApiException(
-            CloudErrorKind.malformed,
-            "This device's or another device's clock looks wrong. Cloud sync stopped.",
-          );
-        } on Object {
-          rethrow;
+          throw _clockError;
+        } on FormatException catch (e) {
+          _retainRemoteIssue(rows[index], e);
+          return;
+        } on TypeError catch (e) {
+          _retainRemoteIssue(rows[index], e);
+          return;
         }
-      }
-      // Conflict records may have seqs beyond the durable pull cursor. The
-      // ordinary feed remains authoritative for cursor advancement.
-    });
+        for (var i = 0; i < keys.length; i++) {
+          final key = keys[i];
+          final count = attempts.update(key, (n) => n + 1, ifAbsent: () => 1);
+          if (count >= 5) {
+            _retainPushIssue(
+              sentByKey[key]!,
+              'conflict\n${jsonEncode(rows[i])}',
+            );
+            deferred.add(key);
+          }
+        }
+        // Only the ordered change feed advances the pull cursor.
+      });
+    } finally {
+      applyingRemote = false;
+    }
   }
 
   void _apply(CloudRecord remote) {
-    if (remote.kind != 'note' && remote.kind != 'folder') {
-      throw const FormatException('Unknown record kind.');
-    }
     if ((remote.kind != 'note' && remote.kind != 'folder') ||
         remote.id != remote.row['id'] ||
-        !_isUuid(remote.id) ||
+        !isCloudV1Id(remote.id) ||
         remote.rev < 1 ||
+        remote.rev > 2147483647 ||
         remote.seq < 1 ||
         !RegExp(r'^[0-9a-f]{64}$').hasMatch(remote.digest) ||
         recordDigest(remote.row) != remote.digest) {
       throw const FormatException('Invalid row identity or digest.');
+    }
+    final saved = repo.db.select(
+      'SELECT rev,digest FROM cloud_notes WHERE kind=? AND id=?',
+      [remote.kind, remote.id],
+    );
+    if (saved.isNotEmpty) {
+      final revision = saved.single['rev'] as int;
+      if (remote.rev < revision ||
+          (remote.rev == revision && remote.digest == saved.single['digest'])) {
+        return; // An earlier feed row or an already applied conflict replay.
+      }
+      if (remote.rev == revision) {
+        throw const FormatException('Cloud revision has inconsistent digests.');
+      }
     }
     if (remote.kind == 'folder') {
       final record = FolderRecord.fromJson(remote.row);
@@ -433,6 +533,10 @@ class CloudSyncEngine {
       return;
     }
     final record = NoteRecord.fromJson(remote.row);
+    if ((record.folderId != null && !isCloudV1Id(record.folderId!)) ||
+        (record.conflictOf != null && !isCloudV1Id(record.conflictOf!))) {
+      throw const FormatException('Invalid note reference identity.');
+    }
     final stamps = [
       record.contentHlc,
       record.pinnedHlc,
@@ -486,10 +590,6 @@ class CloudSyncEngine {
     );
   }
 
-  bool _isUuid(String value) => RegExp(
-    r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
-  ).hasMatch(value);
-
   void _checkSkew(Iterable<dynamic> stamps) {
     final latest = stamps
         .map((h) => h.millis as int)
@@ -514,181 +614,317 @@ class CloudSyncEngine {
     );
   }
 
-  Future<void> _push(String library) async {
+  /// Returns false after a conflict so the next scan reads the current local
+  /// rows, including merges and edits made while the rejected push was in flight.
+  Future<bool> _push(
+    String library,
+    Map<(String, String), int> attempts,
+    Set<(String, String)> deferred,
+  ) async {
     var cursor = pushSeq;
     var scanCursor = cursor;
     var cursorBlocked = false;
+    final unreadable = _unreadableRecords();
+    final stamp = _now();
+    String batchId(int seq) => '${repo.db.deviceId}-$stamp-$seq';
     while (true) {
       final candidates = repo.cloudRecordsSince(scanCursor, limit: 300);
       if (candidates.isEmpty) break;
       final completed = <int>{};
-      // Folders always precede notes within each bounded page.
-      for (final kind in ['folder', 'note']) {
-        final pending = candidates.where((r) => r.kind == kind).toList();
-        final eligible = <({int seq, String kind, Object record})>[];
-        for (final item in pending) {
-          final row = switch (item.record) {
-            NoteRecord n => n.toJson(),
-            FolderRecord f => f.toJson(),
-            _ => const <String, Object?>{},
-          };
-          final id = row['id'] as String? ?? '';
-          final key = '$kind:$id';
-          if (utf8.encode(jsonEncode(row)).length > 180 * 1024) {
-            oversizedRows.add(key);
-          } else {
-            oversizedRows.remove(key);
-            eligible.add(item);
-          }
-        }
-        final batches = _boundedBatches(
-          eligible,
-          (item) => jsonEncode(switch (item.record) {
-            NoteRecord n => n.toJson(),
-            FolderRecord f => f.toJson(),
-            _ => const {},
-          }),
-        );
-        for (final batch in batches) {
-          final items = <CloudPushItem>[];
-          for (final item in batch) {
-            if (item.record case final NoteRecord note) {
-              final missing = repo.db.select(
-                '''SELECT 1 FROM note_attachments na JOIN attachments a ON a.hash=na.hash
-              WHERE na.note_id=? AND a.data IS NULL LIMIT 1''',
-                [note.id],
-              );
-              final failedRefs = repo.db
-                  .select('SELECT hash FROM note_attachments WHERE note_id=?', [
-                    note.id,
-                  ])
-                  .any(
-                    (r) =>
-                        unavailableBlobs.contains(r['hash']) &&
-                        !oversizedAttachments.contains(r['hash']),
-                  );
-              if (missing.isNotEmpty || failedRefs) {
-                continue;
-              }
-            }
-            final row = switch (item.record) {
-              NoteRecord n => n.toJson(),
-              FolderRecord f => f.toJson(),
-              _ => throw StateError('unexpected record'),
-            };
-            final digest = recordDigest(row);
-            final old = repo.db.select(
-              'SELECT rev,digest FROM cloud_notes WHERE kind=? AND id=?',
-              [kind, row['id']],
-            );
-            if (old.isNotEmpty && old.first['digest'] == digest) {
-              completed.add(item.seq);
-              continue;
-            }
-            items.add(
-              CloudPushItem(
-                kind,
-                row['id'] as String,
-                old.isEmpty ? 0 : old.first['rev'] as int,
-                digest,
-                row,
-              ),
-            );
-          }
-          if (items.isEmpty) continue;
-          final results = await api.push(
-            library,
-            '${repo.db.deviceId}-${_now()}-${batch.first.seq}',
-            items,
-          );
-          _checkActive();
-          if (results.length != items.length ||
-              items.any(
-                (item) => !results.any(
-                  (result) => result.kind == item.kind && result.id == item.id,
-                ),
-              )) {
-            throw const CloudApiException(
-              CloudErrorKind.malformed,
-              'Cloud returned incomplete push results.',
-            );
-          }
-          repo.db.transaction(() {
-            for (final result in results) {
-              final item = items.firstWhere(
-                (v) => v.kind == result.kind && v.id == result.id,
-              );
-              final row = item.row;
-              _saveCloud(
-                CloudRecord(
-                  kind: result.kind,
-                  id: result.id,
-                  rev: result.rev,
-                  seq: result.seq,
-                  digest: item.digest,
-                  row: row,
-                ),
-                baseTitle: kind == 'note'
-                    ? row['title'] as String
-                    : row['name'] as String,
-                baseBody: kind == 'note' ? row['body'] as String : null,
-                baseVv: kind == 'note' ? jsonEncode(row['contentVv']) : null,
-                baseHlc: kind == 'note' ? row['contentHlc'] as String : null,
-              );
-            }
-            for (final item in batch) {
-              final row = switch (item.record) {
-                NoteRecord note => note.id,
-                FolderRecord folder => folder.id,
-                _ => '',
-              };
-              if (items.any((sent) => sent.id == row)) completed.add(item.seq);
-            }
-          });
-        }
-      }
-      for (final item in candidates) {
-        if (cursorBlocked) continue;
-        final itemId = switch (item.record) {
-          NoteRecord n => n.id,
-          FolderRecord f => f.id,
-          _ => '',
-        };
-        if (oversizedRows.contains('${item.kind}:$itemId') ||
-            !completed.contains(item.seq)) {
-          cursorBlocked = true;
+      final folders = <CloudPushCandidate>[];
+      final notes = <CloudPushCandidate>[];
+      for (final candidate in candidates) {
+        final kind = candidate.kind;
+        final row = cloudRecordJson(candidate.record);
+        final id = row['id'] as String;
+        if (unreadable.contains((kind, id)) || deferred.contains((kind, id))) {
           continue;
         }
-        cursor = item.seq;
+        final item = pendingPush(kind, row);
+        if (item == null) {
+          completed.add(candidate.seq);
+          continue;
+        }
+        if (deferIncompatiblePush(item) ||
+            (kind == 'note' && !_attachmentsReady(id))) {
+          continue;
+        }
+        (kind == 'folder' ? folders : notes).add((
+          seq: candidate.seq,
+          item: item,
+        ));
       }
+      for (final eligible in [folders, notes]) {
+        for (final batch in cloudPushBatches(library, batchId, eligible)) {
+          if (!await _sendBatch(
+            library,
+            batch,
+            batchId,
+            completed,
+            attempts,
+            deferred,
+          )) {
+            return false;
+          }
+        }
+      }
+      for (final candidate in candidates) {
+        if (!completed.contains(candidate.seq)) cursorBlocked = true;
+        if (!cursorBlocked) cursor = candidate.seq;
+      }
+      // This cursor describes the scanned snapshot. A failure pins it even
+      // when later batches succeed. Edits during I/O receive higher sequences.
       repo.db.transaction(() => repo.db.setMeta('cloud.push_seq', '$cursor'));
       if (candidates.length < 300) break;
       scanCursor = candidates.last.seq;
     }
+    return true;
   }
+
+  CloudPushItem? pendingPush(String kind, Map<String, Object?> row) {
+    final id = row['id'] as String;
+    final digest = recordDigest(row);
+    final old = repo.db.select(
+      'SELECT rev,digest FROM cloud_notes WHERE kind=? AND id=?',
+      [kind, id],
+    );
+    final item = CloudPushItem(
+      kind,
+      id,
+      old.isEmpty ? 0 : old.single['rev'] as int,
+      digest,
+      row,
+    );
+    if (old.isNotEmpty && old.single['digest'] == digest) {
+      if (repo.db.getMeta('$_issuePrefix$kind:$id') != null) {
+        repo.db.transaction(() => _clearPushIssue(item));
+      }
+      return null;
+    }
+    return item;
+  }
+
+  bool _attachmentsReady(String id) {
+    var ready = true;
+    for (final row in repo.db.select(
+      'SELECT hash FROM note_attachments WHERE note_id=?',
+      [id],
+    )) {
+      final hash = row['hash'] as String;
+      if (!_readyBlobs.contains(hash) && !oversizedAttachments.contains(hash)) {
+        unavailableBlobs.add(hash);
+        ready = false;
+      }
+    }
+    return ready;
+  }
+
+  Future<bool> _sendBatch(
+    String library,
+    CloudPushBatch batch,
+    String Function(int) batchId,
+    Set<int> completed,
+    Map<(String, String), int> attempts,
+    Set<(String, String)> deferred, {
+    bool applyConflicts = true,
+  }) async {
+    final items = [for (final row in batch.rows) row.item];
+    late final List<CloudPushResult> results;
+    try {
+      results = await api.push(library, batch.id, items);
+      _checkActive();
+    } on CloudApiException catch (e) {
+      _checkActive();
+      if (e.kind == CloudErrorKind.conflict) {
+        if (!applyConflicts) rethrow;
+        await _applyConflicts(
+          library,
+          items,
+          e.currentRows,
+          attempts,
+          deferred,
+        );
+        return false;
+      }
+      if (e.kind != CloudErrorKind.pushRowTooLarge &&
+          e.kind != CloudErrorKind.pushRowRejected) {
+        rethrow;
+      }
+      if (items.length == 1) {
+        final item = items.single;
+        repo.db.transaction(
+          () => _retainPushIssue(
+            item,
+            e.kind == CloudErrorKind.pushRowTooLarge
+                ? _oversized
+                : _incompatible,
+          ),
+        );
+        deferred.add((item.kind, item.id));
+        return true;
+      }
+      // The Worker rejected the whole group before writing. Split only on
+      // explicit row rejections so ordinary request failures keep their backoff.
+      final middle = batch.rows.length ~/ 2;
+      for (final half in [
+        batch.rows.sublist(0, middle),
+        batch.rows.sublist(middle),
+      ]) {
+        final split = (id: batchId(half.first.seq), rows: half);
+        if (!await _sendBatch(
+          library,
+          split,
+          batchId,
+          completed,
+          attempts,
+          deferred,
+          applyConflicts: applyConflicts,
+        )) {
+          return false;
+        }
+      }
+      return true;
+    }
+    savePushResults(items, results);
+    completed.addAll(batch.rows.map((row) => row.seq));
+    return true;
+  }
+
+  /// Pushes one first-upload batch through the same row isolation and durable
+  /// issue handling used by regular sync. Upload conflicts abort without
+  /// applying remote rows to the local library.
+  Future<Set<int>> sendUploadBatch(
+    String library,
+    CloudPushBatch batch,
+    String Function(int) batchId,
+  ) async {
+    final completed = <int>{};
+    await _sendBatch(
+      library,
+      batch,
+      batchId,
+      completed,
+      <(String, String), int>{},
+      <(String, String)>{},
+      applyConflicts: false,
+    );
+    return completed;
+  }
+
+  void savePushResults(
+    List<CloudPushItem> items,
+    List<CloudPushResult> results,
+  ) {
+    final pending = {for (final item in items) (item.kind, item.id): item};
+    repo.db.transaction(() {
+      for (final result in results) {
+        final item = pending.remove((result.kind, result.id));
+        if (item == null ||
+            result.rev < 1 ||
+            result.rev > 2147483647 ||
+            result.seq < 1) {
+          throw _invalidPushResults;
+        }
+        final row = item.row;
+        final isNote = item.kind == 'note';
+        _saveCloud(
+          CloudRecord(
+            kind: result.kind,
+            id: result.id,
+            rev: result.rev,
+            seq: result.seq,
+            digest: item.digest,
+            row: row,
+          ),
+          baseTitle: row[isNote ? 'title' : 'name'] as String,
+          baseBody: isNote ? row['body'] as String : null,
+          baseVv: isNote ? jsonEncode(row['contentVv']) : null,
+          baseHlc: isNote ? row['contentHlc'] as String : null,
+        );
+        _clearPushIssue(item);
+      }
+      if (pending.isNotEmpty) throw _invalidPushResults;
+    });
+  }
+
+  static const _invalidPushResults = CloudApiException(
+    CloudErrorKind.malformed,
+    'Cloud returned incomplete or invalid push results.',
+  );
 }
 
-List<List<T>> _boundedBatches<T>(List<T> rows, String Function(T) encode) {
-  final result = <List<T>>[];
-  var current = <T>[];
+typedef CloudPushCandidate = ({int seq, CloudPushItem item});
+typedef CloudPushBatch = ({String id, List<CloudPushCandidate> rows});
+
+Map<String, Object?> cloudRecordJson(Object record) => switch (record) {
+  NoteRecord note => note.toJson(),
+  FolderRecord folder => folder.toJson(),
+  _ => throw StateError('Unexpected local cloud record.'),
+};
+
+/// Measures the empty request envelope, each encoded row envelope, and the
+/// separators between them. The batch ID is the one sent on the wire.
+Iterable<CloudPushBatch> cloudPushBatches(
+  String library,
+  String Function(int) batchId,
+  List<CloudPushCandidate> candidates,
+) sync* {
+  var id = '';
+  var rows = <CloudPushCandidate>[];
   var bytes = 0;
-  for (final row in rows) {
-    final size = utf8.encode(encode(row)).length + 128;
-    if (utf8.encode(encode(row)).length > 180 * 1024) {
+  for (final candidate in candidates) {
+    final size = cloudJsonSize(candidate.item.toJson());
+    if (rows.isNotEmpty &&
+        (rows.length == cloudMaxPushRows ||
+            bytes + size + 1 > cloudMaxRequestBytes)) {
+      yield (id: id, rows: rows);
+      rows = [];
+    }
+    if (rows.isEmpty) {
+      id = batchId(candidate.seq);
+      bytes = cloudJsonSize(cloudPushBody(library, id, const []));
+    } else {
+      bytes++; // comma
+    }
+    if (bytes + size > cloudMaxRequestBytes) {
       throw const CloudApiException(
         CloudErrorKind.malformed,
-        'A record is too large to sync.',
+        'A cloud push request exceeds the size limit.',
       );
     }
-    if (current.isNotEmpty &&
-        (current.length >= 50 || bytes + size > 256 * 1024)) {
-      result.add(current);
-      current = <T>[];
-      bytes = 0;
-    }
-    current.add(row);
+    rows.add(candidate);
     bytes += size;
   }
-  if (current.isNotEmpty) result.add(current);
-  return result;
+  if (rows.isNotEmpty) yield (id: id, rows: rows);
 }
+
+final _blobHash = RegExp(r'^[0-9a-f]{64}$');
+
+bool _hasUnrepresentableCodeUnit(String text) {
+  final units = text.codeUnits;
+  for (var i = 0; i < units.length; i++) {
+    final unit = units[i];
+    if (unit == 0) return true;
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (i + 1 >= units.length) return true;
+      final next = units[i + 1];
+      if (next < 0xDC00 || next > 0xDFFF) return true;
+      i++;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// JavaScript must round-trip the values exactly and Postgres JSONB does not
+// accept NUL or unpaired surrogates, even when escaped in the request.
+bool _isV1Json(Object? value) => switch (value) {
+  null || bool() => true,
+  String text => !_hasUnrepresentableCodeUnit(text),
+  int number => number >= -9007199254740991 && number <= 9007199254740991,
+  Map<String, Object?> map => map.entries.every(
+    (entry) => _isV1Json(entry.key) && _isV1Json(entry.value),
+  ),
+  _ => false,
+};

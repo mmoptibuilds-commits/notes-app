@@ -1,3 +1,5 @@
+import 'package:notes/sync/cloud/record_digest.dart';
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -11,6 +13,92 @@ import '../../support/fake_cloud_server.dart';
 import 'matrix_support.dart';
 
 void main() {
+  test('repeated row conflicts stay pending across restart and later accepted writes', () async {
+    final server = FakeCloudServer();
+    final dir = await Directory.systemTemp.createTemp(
+      'notes-conflict-restart-',
+    );
+    addTearDown(() => dir.delete(recursive: true));
+    final path = '${dir.path}/notes.db';
+    final key = Uint8List.fromList(List.generate(32, (i) => i));
+    var device = MatrixDevice(AppDatabase.open(path, key: key));
+    addTearDown(() => device.close());
+    device.link(server);
+    const stuck = '50000000-0000-4000-8000-000000000060';
+    const healthy = '50000000-0000-4000-8000-000000000061';
+    void edit(String id, String title) {
+      final current = device.repo.getRecord(id)!;
+      device.repo.saveContent(
+        id,
+        title: title,
+        body: current.body,
+        base: current.contentVv,
+      );
+    }
+
+    device.repo.createNote(id: stuck, title: 'base');
+    await device.engine(server).sync();
+    edit(stuck, 'pending first edit');
+    device.repo.createNote(id: healthy, title: 'unrelated first edit');
+    var races = 0;
+    server.pushFault = (rows) {
+      if (!rows.any((row) => row.id == stuck)) return null;
+      final existing = server.records['note:$stuck']!;
+      final row = {...existing.row, 'title': 'other device ${++races}'};
+      server.records['note:$stuck'] = CloudRecord(
+        kind: 'note',
+        id: stuck,
+        rev: existing.rev + 1,
+        seq: ++server.seq,
+        digest: recordDigest(row),
+        row: row,
+      );
+      return null; // Normal revision checks reject the resulting stale push.
+    };
+    var engine = device.engine(server);
+    await engine.sync();
+    expect(races, 5);
+    expect(engine.quarantinedRows, 1);
+    expect(engine.pushSeq, 1);
+    expect(device.repo.getNote(stuck)!.title, 'pending first edit');
+    expect(server.records['note:$healthy']!.rev, 1);
+    final evidence = device.db.getMeta('cloud.push_issue.note:$stuck');
+    expect(evidence, contains('other device 5'));
+
+    device.close();
+    device = MatrixDevice(AppDatabase.open(path, key: key));
+    engine = device.engine(server);
+    expect(engine.quarantinedRows, 1);
+    expect(device.db.getMeta('cloud.push_issue.note:$stuck'), evidence);
+    for (var revision = 2; revision <= 3; revision++) {
+      edit(healthy, 'unrelated revision $revision');
+      await engine.sync();
+      expect(engine.pushSeq, 1);
+      expect(server.records['note:$healthy']!.rev, revision);
+      expect(engine.quarantinedRows, 1);
+    }
+
+    server.pushFault = null;
+    edit(stuck, 'latest edit after restart');
+    server.dropNextPushResponse = true;
+    await expectLater(engine.sync(), throwsA(isA<CloudApiException>()));
+    expect(engine.quarantinedRows, 1);
+    device.close();
+    device = MatrixDevice(AppDatabase.open(path, key: key));
+    engine = device.engine(server);
+    await engine.sync();
+    expect(
+      server.records['note:$stuck']!.row['title'],
+      'latest edit after restart',
+    );
+    expect(
+      server.records['note:$stuck']!.rev,
+      17,
+    ); // base + 15 conflicts + one write
+    expect(engine.quarantinedRows, 0);
+    expect(engine.pushSeq, device.db.currentSeq);
+  });
+
   test('sync resumes after each API request boundary fault and lost response', () async {
     final probe = FakeCloudServer();
     final source = matrixDevice(probe);

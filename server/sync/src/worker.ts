@@ -338,6 +338,41 @@ async function route(req: Request, env: Env): Promise<Response> {
     } catch {}
     return json({ libraryId: id, deviceId: auth.dev });
   }
+  if (path === "/v1/library/recover-upload" && method === "POST") {
+    const b = await parseJson(req);
+    if (
+      !b ||
+      !uuid(b.libraryId) ||
+      !uuid(b.previousUploaderDeviceId) ||
+      !Number.isSafeInteger(b.expectedSeq) ||
+      b.expectedSeq < 0
+    )
+      return fail("input", "Invalid upload recovery request", 400);
+    const params = [b.libraryId, b.expectedSeq, b.previousUploaderDeviceId, auth.dev];
+    const transfer = await database.query<{ id: string }>(
+      `UPDATE library SET uploader_device_id=$4::uuid
+      WHERE singleton AND id=$1::uuid AND seq=$2::bigint AND state='uploading'
+        AND uploader_device_id=$3::uuid
+        AND EXISTS (SELECT 1 FROM devices WHERE id=$4::uuid AND revoked_at IS NULL FOR SHARE)
+        AND NOT EXISTS (SELECT 1 FROM devices WHERE id=$3::uuid AND revoked_at IS NULL)
+      RETURNING id`,
+      params,
+    );
+    if (transfer.rows[0]) return json({ libraryId: transfer.rows[0].id, deviceId: auth.dev });
+
+    // A fresh read also sees a competing transfer that committed while the UPDATE waited.
+    const replay = await database.query<{ id: string | null }>(
+      `SELECT l.id FROM devices d LEFT JOIN library l
+        ON l.singleton AND l.id=$1::uuid AND l.seq=$2::bigint AND l.state='uploading'
+        AND l.uploader_device_id=d.id
+        AND NOT EXISTS (SELECT 1 FROM devices WHERE id=$3::uuid AND revoked_at IS NULL)
+      WHERE d.id=$4::uuid AND d.revoked_at IS NULL`,
+      params,
+    );
+    if (!replay.rows[0]) return fail("auth", "Device revoked", 401);
+    if (!replay.rows[0].id) return fail("library", "Upload recovery unavailable", 409);
+    return json({ libraryId: replay.rows[0].id, deviceId: auth.dev });
+  }
   if (path === "/v1/library/ready" && method === "POST") {
     const b = await parseJson(req);
     if (!uuid(b.libraryId)) return fail("input", "Invalid library id", 400);
@@ -424,10 +459,11 @@ async function route(req: Request, env: Env): Promise<Response> {
       maxBytes = Math.min(262144, Math.max(1024, rawBytes));
     const r = await database.query<any>("SELECT sync_changes($1,$2) AS result", [since, limit + 1]),
       result = r.rows[0]?.result ?? { rows: [], head: 0 };
-    let rows = result.rows as any[],
-      kept: any[] = [],
+    const rows = result.rows as any[],
+      pageRows = rows.slice(0, limit);
+    let kept: any[] = [],
       bytes = 256;
-    for (const item of rows) {
+    for (const item of pageRows) {
       const n = Number(item.bytes) + 128 + (kept.length ? 1 : 0);
       if (!kept.length && bytes + n > maxBytes)
         return fail("row_too_large", "One record exceeds the requested page size", 413);
@@ -440,7 +476,7 @@ async function route(req: Request, env: Env): Promise<Response> {
         libraryId: result.libraryId ?? null,
         rows: kept,
         next,
-        more: rows.length > kept.length || (kept.length >= limit && rows.length > limit),
+        more: kept.length < rows.length,
         head: Number(result.head),
       });
     responseStats.set(response, { rows: kept.length, bytes });
@@ -526,7 +562,13 @@ async function route(req: Request, env: Env): Promise<Response> {
     const offset = rawOffset,
       limit = Math.min(196608, Math.max(1, rawLimit));
     const r = await database.query<any>(
-      `SELECT size,mime,$2::bigint AS offset,replace(encode(substring(data from ($2::bigint+1)::integer for $3::integer),'base64'),chr(10),'') AS data,complete FROM blobs WHERE hash=$1 AND complete`,
+      `SELECT size,mime,$2::bigint AS offset,
+          replace(encode(chunk,'base64'),chr(10),'') AS data,
+          ($2::bigint+octet_length(chunk))>=size AS complete
+        FROM (
+          SELECT size,mime,substring(data from ($2::bigint+1)::integer for $3::integer) AS chunk
+          FROM blobs WHERE hash=$1 AND complete
+        ) AS blob_range`,
       [blobMatch[1], offset, limit],
     );
     return r.rows[0]

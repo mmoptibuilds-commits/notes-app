@@ -1,6 +1,6 @@
 # Notes roadmap
 
-Status: [v1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) is distributed (build 20261128). Later releases remain proposed. Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). This roadmap does not authorize work on later releases.
+Status: [v1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) is distributed (build 20261128). The v1.3.3 cloud reliability candidate is prepared as build 20261201; A18/H003 destructive attachment cleanup remains deferred because no safe predicate is established, and A19 storage changes are not needed. Later releases remain proposed. Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8).
 
 Read [REQUIREMENTS.md](REQUIREMENTS.md) for accepted product decisions, [BACKLOG.md](BACKLOG.md) for the complete inventory, and [plans/v1.3.2.md](plans/v1.3.2.md) for the approved application patch. Existing [PRODUCT.md](PRODUCT.md) describes current behavior; future decisions do not retroactively change shipped behavior.
 
@@ -12,7 +12,7 @@ Target: a safe v2.0 milestone before December 31, 2026, if all gates pass. Dates
 | --- | --- | --- | --- |
 | Preparation | Complete | Six skills, four harnesses, isolated worktrees, CI, documentation | PR #8 merged; main CI passed |
 | 1.3.2 | Released | Data integrity: Linux sequence allocation, recovery backups, draft persistence, updater and quarantine safeguards | Crash/recovery, encrypted migration, relevant updater and regression checks |
-| 1.3.3 | Dec 1–4 | Cloud reliability after 1.3.2: pagination, blob downloads, initial upload, request sizing, legacy IDs, retries, relink and safe cleanup | Isolated backend convergence and interruption tests; no silent skipped edits |
+| 1.3.3 | Dec 1–4 | Cloud reliability: pagination, attachment downloads, initial upload recovery, request sizing, legacy IDs, retries and relinking | A07–A17 implementation and regression work recorded in v1.3.3 handovers; A18/H003 cleanup deferred without a safe predicate; A19 storage change not needed |
 | 1.4.0 | Dec 4–7 | Editor reliability after safe saves and sync: selection/keyboard, formatting, Undo/Redo, code, find/replace, Markdown shortcuts, bounded history | Mouse, keyboard, touch, reopen and sync regression tests |
 | 1.5.0 | Dec 7–11 | Everyday UX: desktop controls, organization, templates, links, details, Android toolbar, themes/backgrounds, change log | Responsive, accessibility, keyboard and performance checks |
 | 1.6.0 | Dec 11–16 | Open-note updates, concurrent editing, presence, offline merge and recovery; LAN removal only after cloud parity | Prototype proves convergence, replay, old-peer handling and free-tier budget |
@@ -38,6 +38,18 @@ Workspace authorization must apply to notes, search, folders, Trash, history, me
 - Reproduce defects before changes; add focused regressions and test old databases/peers. Use synthetic data and isolated backend. Run full relevant Flutter and Worker checks, package smoke checks, and independent review on exact candidate SHA. Record actual commands, results and skips.
 - Finish all autonomous work before requesting consolidated manual device checks. Owner approval is required for merges, signing/publication, production deployment and installs on owner devices; preserve existing release procedures.
 - Update product, architecture, decisions and tests with behavior changes. Do not mark tasks complete without evidence. Keep version numbers and updater trust intact.
+
+## v1.3.3 integration sequence
+
+Candidate code `dd11eb6` on `codex/v133-setup` passed all local gates and independent review (see [handovers/v1.3.3.md](handovers/v1.3.3.md)). The release-completion gates above still apply. Remaining steps, in order, each needing the owner's approval where stated:
+
+1. Push `codex/v133-setup` and open a draft PR against `main`; GitHub CI must pass on the PR head.
+2. Owner review and merge into `main` (owner approval).
+3. Deploy the Worker to the test Worker, verify, then production (owner approval). No Neon migration is added.
+4. Android release signing and build, consolidated manual device checks including the new cloud screens (owner approval).
+5. Tag `v1.3.3`, publish, install on owner devices, record distribution (owner approval).
+
+v1.4.0 implementation stays closed until these complete. The existing `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish` branches are not part of v1.3.3.
 
 ## Beyond v2.0 and open placement
 

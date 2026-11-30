@@ -33,13 +33,28 @@ class FakeCloudService extends CloudService {
     missingAttachments: 0,
     folderReferenceErrors: 0,
   );
+  CloudRelinkReport testRelinkReport = const CloudRelinkReport(
+    previousLibraryId: 'old-library',
+    libraryId: 'test-library',
+    seq: 4,
+    libraryReady: true,
+    matchingRows: 2,
+    pendingEdits: 1,
+    localOnlyRows: 0,
+    unresolvedRows: 0,
+    unavailableAttachments: 0,
+  );
+  bool testNeedsRelink = false;
   bool failSignIn = false;
-  int uploads = 0, joins = 0;
+  bool lastReuploadMissingLibrary = false;
+  int uploads = 0, joins = 0, relinks = 0;
 
   @override
   CloudPhase get phase => testPhase;
   @override
   CloudStatus get status => testStatus.copyWith(phase: testPhase);
+  @override
+  bool get needsRelink => testNeedsRelink;
 
   @override
   Map<String, int> localSummary() => {
@@ -62,7 +77,7 @@ class FakeCloudService extends CloudService {
   Future<CloudLibraryInfo> libraryInfo() async {
     final lib = remoteLibrary;
     if (lib == null) {
-      throw const CloudApiException(CloudErrorKind.notFound, 'x');
+      throw const CloudApiException(CloudErrorKind.libraryMissing, 'x');
     }
     return lib;
   }
@@ -75,8 +90,10 @@ class FakeCloudService extends CloudService {
   Future<void> uploadLibrary(
     VerifiedBackup backup, {
     void Function(CloudSyncProgress)? onProgress,
+    bool reuploadMissingLibrary = false,
   }) async {
     uploads++;
+    lastReuploadMissingLibrary = reuploadMissingLibrary;
   }
 
   @override
@@ -85,6 +102,17 @@ class FakeCloudService extends CloudService {
   @override
   Future<void> join(JoinReport report) async {
     joins++;
+  }
+
+  @override
+  Future<CloudRelinkReport> inspectForRelink() async => testRelinkReport;
+
+  @override
+  Future<void> relink(CloudRelinkReport report) async {
+    relinks++;
+    testNeedsRelink = false;
+    testPhase = CloudPhase.ready;
+    notifyListeners();
   }
 
   @override

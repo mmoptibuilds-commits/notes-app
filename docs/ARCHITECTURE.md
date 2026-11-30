@@ -130,7 +130,7 @@ holds the applied version.
 
 | Table | Purpose | Key columns |
 |---|---|---|
-| `local_meta` | device-local state, never synced | `device_id`, `hlc_last`, `seq`, `identity_private` (X25519 private key), LAN/cloud cursors and cloud state |
+| `local_meta` | device-local state, never synced | `device_id`, `hlc_last`, `seq`, `identity_private` (X25519 private key), LAN/cloud cursors, cloud state, and persistent re-link/missing-library markers |
 | `settings` | per-device preferences and small UI/updater state, never synced | `key`, `value` |
 | `folders` | flat folders | `id`, `name` + `name_hlc`, `deleted` + `deleted_hlc`, `local_seq` |
 | `notes` | every note, including deleted-forever tombstones | see 2.2 |
@@ -706,38 +706,93 @@ the previous refresh token accepted for 60 seconds to recover a lost response.
 The app does not retain email or account subject. The server allows five active
 devices total.
 
-The client pulls ordered change pages and pushes bounded batches, uploading
-folders before notes. It persists pull and push cursors and per-record server
+The client pulls ordered change pages and pushes batches sized to the exact
+encoded UTF-8 `/v1/push` body (up to 50 rows and 256 KiB), uploading folders
+before notes. It persists pull and push cursors and per-record server
 revision/digest plus the common content base. Digests prevent echoing records
-received from the server. A push conflict (409) causes the client to apply the
-returned current rows and retry; a `missing` conflict entry clears stale local
-revision bookkeeping so the row can be reinserted. It retries for at most five
-rounds. Blob checks identify
-missing and partial uploads; chunks resume from the returned length. Blob data
-is SHA-256 checked before local storage. Malformed rows are kept in bounded
-quarantine and retried on later pulls. Each page and batch updates rows and
+received from the server. Non-v1 IDs, non-v1 `folderId`/`conflictOf`
+references, unrepresentable JSON values, and oversized rows stay unmodified in
+the local database with surfaced durable issue state in `local_meta`, keeping
+the push watermark behind unrecoverable edits while valid changes proceed.
+Explicit per-row Worker rejections split the batch to isolate only the failing
+row; network, rate-limit, authorization and clock-skew failures are never
+reclassified as row defects. A push conflict (409) causes the client to verify
+the library ID and apply the returned conflict group atomically inside a
+savepoint; a `missing` conflict entry clears stale local revision bookkeeping
+so the row can be reinserted, while an unreadable conflict row rolls back the
+group and is retained in cloud quarantine. Records that repeatedly conflict
+five times within a sync retain their conflict evidence and defer for that run
+so unrelated valid changes still advance. Attachment planning reads metadata
+first and loads bytes only for missing or partial uploads; chunks resume from
+the returned length, blob data is SHA-256 checked before local storage, and
+missing or corrupt references stay surfaced without blocking unrelated notes.
+Malformed pulled rows are kept in bounded cloud quarantine and retried on later
+pulls without touching LAN quarantine. Each page and batch updates rows and
 progress together in local transactions.
 
 Cloud `CloudService` phases are unavailable, off, signed out, signed in,
-uploading, ready and paused. While active it polls the Durable Object head every
-10 seconds while the window is visible and every 30 seconds while minimized (no
-Neon request), pushes local changes 2 seconds after the last save (10 seconds
-at most after the first save of a run), performs a Neon backstop at
+uploading, library missing, ready and paused. While active it polls the Durable
+Object head every 10 seconds while the window is visible and every 30 seconds
+while minimized (no Neon request), pushes local changes 2 seconds after the
+last save (10 seconds at most after the first save of a run), performs a Neon backstop at
 start/resume/manual sync and at most hourly, and retries failures after
-30 seconds, 2 minutes, 10 minutes and 30 minutes, except that the first head
-poll that succeeds after a failure syncs immediately. Android pushes waiting
-edits when it is paused, before it stops. Only one sync
-runs at once; a request received during a run queues one follow-up. Android
-stops polling when paused and runs foreground-only; Linux runs while open or
+30 seconds, 2 minutes, 10 minutes and 30 minutes, or after the server's
+`Retry-After` delay when present. Head polls, local-edit debounce, queued
+follow-up runs, lifecycle resume, and re-link inspection or confirmation do
+not bypass an active retry deadline; **Sync now** explicitly clears it and
+tries immediately. An explicit request queued during a sync is discarded if
+that sync receives a new retry deadline. Android pushes waiting edits when it
+is paused, before it stops. A changed library ID stops automatic sync and
+persists a device-local re-link marker so the card remains visible after a
+restart. A checked, explicitly confirmed re-link, accepted new link, or
+sign-out clears both library-state markers. Sign-out keeps the saved library ID
+and local notes; a later sign-in classifies the current response again and does
+not create or link a replacement library.
+A missing library has a separate state: automatic resume does not create a new
+library. The user can create one only after a verified backup and explicit
+re-upload confirmation; accepting its new ID resets `cloud_notes` and both
+cursors in the same transaction while keeping all local notes and pending edits.
+An uploading response owned by another device stays retryable with backoff and
+is shown as a cloud-library re-upload status; it never creates a re-link marker.
+Only one sync runs at once; a request received during a run queues one follow-up.
+Android stops polling when paused and runs foreground-only; Linux runs while open or
 minimized and stops on quit. Active cloud sync suppresses LAN auto-sync; manual
 LAN sync remains usable.
 
 Uploading first creates and re-reads a verified export, then asks the user to
 confirm. It initializes the library and uploads blobs, folders and notes before
 marking it ready; progress is persisted so interrupted uploads can resume.
-Joining performs a read-only dry run first: record digests, attachment hashes
+Resume verifies that the remote manifest is a subset of the local snapshot. If
+an interrupted upload belongs to a revoked or absent device, the client uses
+the existing `POST /v1/library/recover-upload` route with the exact library ID,
+sequence and previous uploader ID, then confirms ownership from a fresh library
+read before proceeding. It preserves the upload's records, blobs and sequence.
+An uploading library must match the saved library ID when this device already
+has a link; a mismatch is refused without replacing that link. If the saved
+library lookup returns 404, the client records a separate missing-library
+state and does not initialize a replacement during automatic resume. A
+verified-backup and explicit re-upload confirmation can initialize a new
+library; accepting its new ID resets `cloud_notes` and both sync cursors in one
+transaction, preserving every local row and pending edit. A push 409 with the
+Worker message `Library is uploading` uses retry backoff; only the `Wrong
+library` push response sets the persistent mismatch marker.
+Initial-upload row rejections are isolated and surfaced durably, so valid rows
+continue. Blob checks deduplicate hashes into groups of at most 100 and validate
+partial offsets before resuming. Joining performs a read-only dry run first:
+record digests, attachment hashes
 and folder references must match, except an empty device can join by pulling.
 Mismatch reports counts and does not link or mutate the local library.
+
+Re-link is offered when the saved library ID differs from the account's current
+library. A read-only inspection checks exact rows, saved cloud bases for pending
+edits, folder references and attachment availability; it reports counts only.
+Retry deadlines also gate inspection and confirmation, and a cloud change after
+the inspection invalidates its report. The explicit confirmation repeats the
+inspection and compares the counts shown before writing, then a transaction
+updates the library ID and pull cursor, removes stale bases, records bases for
+exact rows, and retains or rewinds the push cursor to replay verified pending
+edits. Unresolved rows, unavailable attachments, or state changes during the
+check block the operation without changing the local library.
 
 Cloud rows are limited to 180 KiB and attachments to 20 MiB. Pushes contain at
 most 50 rows/256 KiB; change pages default to 50 rows/256 KiB and cap at 100

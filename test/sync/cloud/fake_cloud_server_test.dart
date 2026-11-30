@@ -140,7 +140,7 @@ void main() {
         isA<CloudApiException>().having(
           (e) => e.kind,
           'kind',
-          CloudErrorKind.conflict,
+          CloudErrorKind.libraryUploading,
         ),
       ),
     );
@@ -152,7 +152,13 @@ void main() {
         'application/octet-stream',
         Uint8List(0),
       ),
-      throwsA(isA<CloudApiException>()),
+      throwsA(
+        isA<CloudApiException>().having(
+          (e) => e.kind,
+          'kind',
+          CloudErrorKind.libraryUploading,
+        ),
+      ),
     );
   });
 }

@@ -23,6 +23,7 @@ class _CloudScreenState extends State<CloudScreen> {
   String? _message;
   VerifiedBackup? _backup;
   JoinReport? _report;
+  CloudRelinkReport? _relinkReport;
   Future<CloudLibraryInfo?>? _library;
   Future<Map<String, Object?>>? _devices;
 
@@ -45,7 +46,7 @@ class _CloudScreenState extends State<CloudScreen> {
     try {
       return await cloud.libraryInfo();
     } on CloudApiException catch (e) {
-      if (e.kind == CloudErrorKind.notFound) return null;
+      if (e.kind == CloudErrorKind.libraryMissing) return null;
       rethrow;
     }
   }
@@ -86,10 +87,12 @@ class _CloudScreenState extends State<CloudScreen> {
           'This server is private. Sign in with your own Google account.',
         CloudErrorKind.network =>
           'You appear to be offline. Check your connection and try again.',
-        _ =>
-          'Cloud sync could not finish. Check your connection and try again.',
+        CloudErrorKind.libraryMissing ||
+        CloudErrorKind.libraryUploading => error.message,
+        _ => error.message,
       };
     }
+    if (error is StateError) return error.message;
     return 'Cloud sync could not finish. Try again.';
   }
 
@@ -126,6 +129,10 @@ class _CloudScreenState extends State<CloudScreen> {
     if (status.phase == CloudPhase.off ||
         status.phase == CloudPhase.signedOut) {
       return _signedOut(context, cloud);
+    }
+    if (cloud.needsRelink) return _relink(context, cloud);
+    if (status.phase == CloudPhase.libraryMissing) {
+      return _upload(context, cloud, missing: true);
     }
     if (status.phase == CloudPhase.uploading) return _uploading(context, cloud);
     if (status.phase == CloudPhase.ready || status.phase == CloudPhase.paused) {
@@ -209,20 +216,34 @@ class _CloudScreenState extends State<CloudScreen> {
     ],
   );
 
-  Widget _upload(BuildContext context, CloudService cloud) {
+  Widget _upload(
+    BuildContext context,
+    CloudService cloud, {
+    bool missing = false,
+  }) {
     final summary = cloud.localSummary();
     final backup = _backup;
     return _Card(
       children: [
-        Text('Upload this library', style: _titleStyle(context)),
+        Text(
+          missing ? 'Cloud library missing' : 'Upload this library',
+          style: _titleStyle(context),
+        ),
         const SizedBox(height: 8),
+        if (missing)
+          const Text(
+            'The linked cloud library no longer exists. A new library will receive every local folder and note, including previously synced notes. Local notes and pending edits stay on this device.',
+          ),
+        if (missing) const SizedBox(height: 8),
         Text(
           '${_plural(summary['notes'] ?? 0, 'note')} · ${_plural(summary['folders'] ?? 0, 'folder')} · ${_plural(summary['images'] ?? 0, 'image')} · ${_size(summary['bytes'] ?? 0)}',
         ),
-        const SizedBox(height: 8),
-        const Text(
-          'This makes a one-time copy. The server will hold a readable copy of your notes.',
-        ),
+        if (!missing) ...[
+          const SizedBox(height: 8),
+          const Text(
+            'This makes a one-time copy. The server will hold a readable copy of your notes.',
+          ),
+        ],
         const SizedBox(height: 16),
         Text('1. Verified backup', style: _titleStyle(context)),
         const SizedBox(height: 6),
@@ -246,24 +267,35 @@ class _CloudScreenState extends State<CloudScreen> {
             ),
           ),
         const SizedBox(height: 16),
-        Text('2. Upload', style: _titleStyle(context)),
+        Text(
+          missing ? '2. Re-upload' : '2. Upload',
+          style: _titleStyle(context),
+        ),
         const SizedBox(height: 6),
         _button(
-          'Upload this library',
+          missing ? 'Re-upload this library' : 'Upload this library',
           backup == null || _working
               ? null
               : () async {
                   final ok = await confirmDialog(
                     context,
-                    title: 'Upload this library?',
-                    message:
-                        'The server will store a readable copy of these notes. A verified backup is ready at ${backup.path}.',
-                    confirmLabel: 'Upload',
+                    title: missing
+                        ? 'Re-upload to a new cloud library?'
+                        : 'Upload this library?',
+                    message: missing
+                        ? 'This will create a new cloud library and upload all local folders and notes, including previously synced notes. Pending local edits are included. A verified backup is ready at ${backup.path}.'
+                        : 'The server will store a readable copy of these notes. A verified backup is ready at ${backup.path}.',
+                    confirmLabel: missing ? 'Re-upload' : 'Upload',
                   );
                   if (ok) {
                     await _act(
-                      () => cloud.uploadLibrary(backup),
-                      success: 'Upload complete.',
+                      () => cloud.uploadLibrary(
+                        backup,
+                        reuploadMissingLibrary: missing,
+                      ),
+                      success: missing
+                          ? 'Re-upload complete.'
+                          : 'Upload complete.',
                     );
                   }
                 },
@@ -281,6 +313,10 @@ class _CloudScreenState extends State<CloudScreen> {
       const Text(
         'Upload is in progress. It can resume after you leave this screen.',
       ),
+      if (cloud.status.lastError case final message?) ...[
+        const SizedBox(height: 8),
+        Text(message),
+      ],
       _progress(cloud.status.uploadProgress),
       _button(
         'Resume upload',
@@ -359,6 +395,65 @@ class _CloudScreenState extends State<CloudScreen> {
     );
   }
 
+  Widget _relink(BuildContext context, CloudService cloud) {
+    final report = _relinkReport;
+    return _Card(
+      children: [
+        Text('Cloud library changed', style: _titleStyle(context)),
+        const SizedBox(height: 8),
+        const Text(
+          'The cloud library changed. Check it against this device before re-linking. Local notes, drafts and import recovery stay here.',
+        ),
+        const SizedBox(height: 12),
+        _button(
+          _working && report == null ? 'Checking…' : 'Check before re-linking',
+          _working
+              ? null
+              : () => _act(() async {
+                  _relinkReport = await cloud.inspectForRelink();
+                }, success: 'Re-link check complete.'),
+          icon: Icons.fact_check_outlined,
+        ),
+        if (report != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            'Matching rows: ${report.matchingRows}\nPending edits: ${report.pendingEdits}\nOnly on this device: ${report.localOnlyRows}\nUnresolved rows: ${report.unresolvedRows}\nUnavailable attachments: ${report.unavailableAttachments}',
+            semanticsLabel: 'Re-link check counts',
+          ),
+          if (report.compatible) ...[
+            const SizedBox(height: 12),
+            _button(
+              'Re-link this device',
+              _working
+                  ? null
+                  : () async {
+                      final ok = await confirmDialog(
+                        context,
+                        title: 'Re-link this device?',
+                        message: 'Notes will recheck the cloud library before linking. Pending local edits will sync against their saved cloud versions.',
+                        confirmLabel: 'Re-link',
+                      );
+                      if (ok) {
+                        await _act(
+                          () => cloud.relink(report),
+                          success: 'This device re-linked.',
+                        );
+                        if (mounted) setState(() => _relinkReport = null);
+                      }
+                    },
+            ),
+          ] else
+            const Padding(
+              padding: EdgeInsets.only(top: 10),
+              child: Text(
+                'The libraries do not match safely. This device was not linked and its local data is unchanged.',
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _ready(BuildContext context, CloudService cloud) {
     final s = cloud.status;
     final state = s.phase == CloudPhase.paused
@@ -378,6 +473,11 @@ class _CloudScreenState extends State<CloudScreen> {
             color: s.needsAttention ? AppPalette.of(context).danger : null,
           ),
         ),
+        if (s.needsAttention && s.lastError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(s.lastError!),
+          ),
         if (s.lastSyncAt != null)
           Padding(
             padding: const EdgeInsets.only(top: 4),

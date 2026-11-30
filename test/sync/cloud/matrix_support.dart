@@ -179,6 +179,20 @@ class FaultCloudApi implements CloudApi {
   }
 
   @override
+  Future<Map<String, Object?>> recoverUpload(
+    String libraryId,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    _before('recoverUpload');
+    return inner.recoverUpload(
+      libraryId,
+      expectedSeq,
+      previousUploaderDeviceId,
+    );
+  }
+
+  @override
   Future<void> markReady(String libraryId) async {
     _before('markReady');
     return inner.markReady(libraryId);

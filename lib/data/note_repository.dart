@@ -941,6 +941,25 @@ class NoteRepository {
 
   Uint8List? attachmentBytes(String hash) => getAttachment(hash);
 
+  /// Cloud transfer can plan from metadata without reading stored image bytes.
+  /// Include dangling references so they can be reported and downloaded.
+  List<({String hash, String mime, int size, bool hasData})>
+  cloudAttachmentMetadata() => [
+    for (final row in db.select('''
+      SELECT hash,mime,size,data IS NOT NULL AS has_data FROM attachments
+      UNION ALL
+      SELECT DISTINCT na.hash,'',0,0 FROM note_attachments na
+      LEFT JOIN attachments a ON a.hash=na.hash WHERE a.hash IS NULL
+      ORDER BY hash
+    '''))
+      (
+        hash: row['hash'] as String,
+        mime: row['mime'] as String,
+        size: row['size'] as int,
+        hasData: row['has_data'] == 1,
+      ),
+  ];
+
   /// Stores a downloaded attachment after the caller has verified its hash.
   void storeCloudAttachment(String hash, String mime, Uint8List bytes) {
     if (sha256Hex(bytes) != hash) {

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll, vi, afterEach } from "vitest";
+import { describe, expect, it, beforeAll, beforeEach, vi, afterEach } from "vitest";
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import worker, { type Env } from "../src/worker.js";
@@ -95,6 +95,35 @@ const env: Env = {
   COORDINATOR: fakeNs,
   DB: database,
 };
+const isolatedFixture = async () => {
+  await pg.exec("DELETE FROM records; DELETE FROM blobs; DELETE FROM library; DELETE FROM devices");
+  await pg.query("INSERT INTO devices(id,name,refresh_hash) VALUES($1,'synthetic','hash')", [id]);
+  await pg.query(
+    "INSERT INTO library(id,state,uploader_device_id) VALUES($1,'ready',$1)",
+    [id],
+  );
+  const token = await accessToken(secret, id, Math.floor(Date.now() / 1000) + 60);
+  return {
+    pg,
+    env,
+    token,
+    clean: async () =>
+      pg.exec("DELETE FROM records; DELETE FROM blobs; DELETE FROM library; DELETE FROM devices"),
+  };
+};
+
+const seedRecords = async (localPg: PGlite, count: number, bodyLength = 32) => {
+  await localPg.query("DELETE FROM records");
+  await localPg.query("UPDATE library SET seq=$1", [count]);
+  for (let seq = 1; seq <= count; seq++) {
+    const noteId = `00000000-0000-4000-8000-${seq.toString().padStart(12, "0")}`;
+    await localPg.query(
+      "INSERT INTO records(kind,id,rev,seq,digest,row) VALUES('note',$1,1,$2,$3,$4::jsonb)",
+      [noteId, seq, digest, JSON.stringify({ body: "x".repeat(bodyLength), seq })],
+    );
+  }
+};
+
 const request = (path: string, method = "GET", body?: unknown, token?: string) =>
   new Request("https://worker.example.invalid" + path, {
     method,
@@ -763,6 +792,251 @@ describe("request boundary", () => {
   });
 });
 
+describe("v1 change page contract", () => {
+  it.each([
+    { total: 49, limit: 50 },
+    { total: 50, limit: 50 },
+    { total: 51, limit: 50 },
+    { total: 100, limit: 100 },
+    { total: 101, limit: 100 },
+  ])("returns at most $limit rows from $total changes and resumes exactly", async ({
+    total,
+    limit,
+  }) => {
+    const fixture = await isolatedFixture();
+    try {
+      await seedRecords(fixture.pg, total);
+      const response = await worker.fetch(
+        request(`/v1/changes?since=0&limit=${limit}`, "GET", undefined, fixture.token),
+        fixture.env,
+      );
+      expect(response.status).toBe(200);
+      const page = (await response.json()) as any;
+      expect(Object.keys(page).sort()).toEqual(["head", "libraryId", "more", "next", "rows"]);
+      expect(page.libraryId).toBe(id);
+      expect(page.head).toBe(total);
+      expect(page.rows.map((row: any) => row.seq)).toEqual(
+        Array.from({ length: Math.min(total, limit) }, (_, index) => index + 1),
+      );
+      expect(page.rows.length).toBeLessThanOrEqual(limit);
+      expect(page.next).toBe(Math.min(total, limit));
+      expect(page.more).toBe(total > limit);
+      expect(Object.keys(page.rows[0]).sort()).toEqual([
+        "bytes",
+        "digest",
+        "id",
+        "kind",
+        "rev",
+        "row",
+        "seq",
+      ]);
+
+      const received = [...page.rows.map((row: any) => row.seq)];
+      if (page.more) {
+        const resumedResponse = await worker.fetch(
+          request(
+            `/v1/changes?since=${page.next}&limit=${limit}`,
+            "GET",
+            undefined,
+            fixture.token,
+          ),
+          fixture.env,
+        );
+        expect(resumedResponse.status).toBe(200);
+        const resumed = (await resumedResponse.json()) as any;
+        expect(resumed.rows.map((row: any) => row.seq)).toEqual([limit + 1]);
+        expect(resumed.next).toBe(total);
+        expect(resumed.more).toBe(false);
+        received.push(...resumed.rows.map((row: any) => row.seq));
+      }
+      expect(received).toEqual(Array.from({ length: total }, (_, index) => index + 1));
+
+      const exhaustedResponse = await worker.fetch(
+        request(`/v1/changes?since=${total}&limit=${limit}`, "GET", undefined, fixture.token),
+        fixture.env,
+      );
+      const exhausted = (await exhaustedResponse.json()) as any;
+      expect(exhausted.rows).toEqual([]);
+      expect(exhausted.next).toBe(total);
+      expect(exhausted.more).toBe(false);
+      expect(exhausted.head).toBe(total);
+    } finally {
+      await fixture.clean();
+    }
+  });
+
+  it("keeps byte-limited pages ordered when the head moves between requests", async () => {
+    const fixture = await isolatedFixture();
+    try {
+      const initialTotal = 11;
+      await seedRecords(fixture.pg, initialTotal, 350);
+      await fixture.pg.query(
+        "UPDATE records SET seq=14 WHERE id='00000000-0000-4000-8000-000000000004'",
+      );
+      await fixture.pg.query("UPDATE library SET seq=14");
+      const maxBytes = 2048;
+      const received: number[] = [];
+      const pageHeads: number[] = [];
+      let cursor = 0;
+      let previousHead = 0;
+      let addedAfterFirstPage = false;
+      let pageCount = 0;
+      while (true) {
+        const previousCursor = cursor;
+        const response = await worker.fetch(
+          request(
+            `/v1/changes?since=${cursor}&limit=100&maxBytes=${maxBytes}`,
+            "GET",
+            undefined,
+            fixture.token,
+          ),
+          fixture.env,
+        );
+        expect(response.status).toBe(200);
+        const payload = await response.text();
+        expect(new TextEncoder().encode(payload).byteLength).toBeLessThanOrEqual(maxBytes);
+        const page = JSON.parse(payload) as any;
+        pageCount++;
+        expect(page.head).toBeGreaterThanOrEqual(previousHead);
+        expect(page.head).toBeGreaterThanOrEqual(page.next);
+        expect(page.rows.length).toBeGreaterThan(0);
+        expect(page.rows.length).toBeLessThanOrEqual(100);
+        expect(page.rows.map((row: any) => row.seq)).toEqual(
+          [...page.rows.map((row: any) => row.seq)].sort((a: number, b: number) => a - b),
+        );
+        expect(page.next).toBe(page.rows[page.rows.length - 1].seq);
+        expect(page.next).toBeGreaterThan(previousCursor);
+        received.push(...page.rows.map((row: any) => row.seq));
+        pageHeads.push(page.head);
+        previousHead = page.head;
+        cursor = page.next;
+
+        if (!addedAfterFirstPage) {
+          const noteId = "00000000-0000-4000-8000-000000000015";
+          await fixture.pg.query(
+            "INSERT INTO records(kind,id,rev,seq,digest,row) VALUES('note',$1,1,15,$2,$3::jsonb)",
+            [noteId, digest, JSON.stringify({ body: "new head", seq: 15 })],
+          );
+          await fixture.pg.query("UPDATE library SET seq=15");
+          addedAfterFirstPage = true;
+        }
+        if (!page.more) break;
+        expect(page.next).toBeLessThan(page.head);
+      }
+      expect(pageCount).toBeGreaterThan(1);
+      expect(pageHeads).toContain(14);
+      expect(pageHeads).toContain(15);
+      expect(received).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 14, 15]);
+
+      const exhaustedResponse = await worker.fetch(
+        request(
+          `/v1/changes?since=${cursor}&limit=100&maxBytes=${maxBytes}`,
+          "GET",
+          undefined,
+          fixture.token,
+        ),
+        fixture.env,
+      );
+      const exhausted = (await exhaustedResponse.json()) as any;
+      expect(exhausted.rows).toEqual([]);
+      expect(exhausted.next).toBe(cursor);
+      expect(exhausted.more).toBe(false);
+    } finally {
+      await fixture.clean();
+    }
+  });
+});
+
+describe("v1 blob range contract", () => {
+  it.each([192 * 1024, 192 * 1024 + 1, 2 * 192 * 1024 + 137])(
+    "downloads %i bytes through final-range completion without omissions",
+    async (size) => {
+      const fixture = await isolatedFixture();
+      try {
+        const original = Uint8Array.from({ length: size }, (_, index) => (index * 31 + 7) % 256);
+        const hash = Array.from(
+          new Uint8Array(await crypto.subtle.digest("SHA-256", original)),
+        )
+          .map((value) => value.toString(16).padStart(2, "0"))
+          .join("");
+        await fixture.pg.query(
+          "INSERT INTO blobs(hash,mime,size,data,complete) VALUES($1,$2,$3,decode($4,'base64'),true)",
+          [hash, "application/octet-stream", size, Buffer.from(original).toString("base64")],
+        );
+        const partialHash = "f".repeat(64);
+        await fixture.pg.query(
+          "INSERT INTO blobs(hash,mime,size,data,complete) VALUES($1,$2,3,decode($3,'base64'),false)",
+          [partialHash, "application/octet-stream", "aGk="],
+        );
+        const incomplete = await worker.fetch(
+          request(`/v1/blobs/${partialHash}`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        expect(incomplete.status).toBe(404);
+
+        const firstResponse = await worker.fetch(
+          request(`/v1/blobs/${hash}`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        expect(firstResponse.status).toBe(200);
+        const first = (await firstResponse.json()) as any;
+        expect(Object.keys(first).sort()).toEqual(["complete", "data", "mime", "offset", "size"]);
+        expect(typeof first.offset).toBe("number");
+        expect(typeof first.size).toBe("number");
+        expect(first.offset).toBe(0);
+        expect(first.size).toBe(size);
+        expect(first.mime).toBe("application/octet-stream");
+        expect(first.data).not.toMatch(/\s/);
+        expect(Buffer.from(first.data, "base64").length).toBe(Math.min(size, 192 * 1024));
+        expect(first.complete).toBe(size <= 192 * 1024);
+
+        const nonzeroResponse = await worker.fetch(
+          request(`/v1/blobs/${hash}?offset=17&limit=512`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        const nonzero = (await nonzeroResponse.json()) as any;
+        expect(nonzero.offset).toBe(17);
+        expect(nonzero.complete).toBe(false);
+        expect(Buffer.from(nonzero.data, "base64")).toEqual(Buffer.from(original.slice(17, 529)));
+
+        const assembled = new Uint8Array(size);
+        const offsets: number[] = [];
+        let offset = 0;
+        let complete = false;
+        while (!complete) {
+          offsets.push(offset);
+          const response = await worker.fetch(
+            request(`/v1/blobs/${hash}?offset=${offset}`, "GET", undefined, fixture.token),
+            fixture.env,
+          );
+          expect(response.status).toBe(200);
+          const part = (await response.json()) as any;
+          const data = Buffer.from(part.data, "base64");
+          expect(part.data).not.toMatch(/\s/);
+          expect(part.offset).toBe(offset);
+          expect(data.length).toBeLessThanOrEqual(192 * 1024);
+          expect(part.complete).toBe(offset + data.length >= size);
+          expect(data.length > 0 || part.complete).toBe(true);
+          assembled.set(data, offset);
+          offset += data.length;
+          complete = part.complete;
+        }
+        expect(offset).toBe(size);
+        expect(offsets).toEqual(
+          Array.from({ length: Math.ceil(size / (192 * 1024)) }, (_, index) => index * 192 * 1024),
+        );
+        expect(
+          Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", assembled)))
+            .map((value) => value.toString(16).padStart(2, "0"))
+            .join(""),
+        ).toBe(hash);
+      } finally {
+        await fixture.clean();
+      }
+    },
+  );
+});
+
 describe("account authorization (production sign-in path)", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -897,5 +1171,312 @@ describe("account authorization (production sign-in path)", () => {
       );
       expect(response.status, `${method} ${path}`).toBe(401);
     }
+  });
+});
+
+describe("v1 upload recovery", () => {
+  const recoveryPath = "/v1/library/recover-upload";
+  const recipient = "22222222-2222-4222-8222-222222222222";
+  const other = "33333333-3333-4333-8333-333333333333";
+  const expected = { libraryId: id, expectedSeq: 0, previousUploaderDeviceId: id };
+  let fixture: Awaited<ReturnType<typeof isolatedFixture>>;
+  let recipientToken: string;
+
+  const tokenFor = (device: string) =>
+    accessToken(secret, device, Math.floor(Date.now() / 1000) + 60);
+  const recover = (token?: string, body: unknown = expected, targetEnv = env) =>
+    worker.fetch(request(recoveryPath, "POST", body, token), targetEnv);
+  const libraryRow = async () =>
+    (await pg.query<Record<string, unknown>>("SELECT * FROM library")).rows[0];
+  const revokePredecessor = async () => {
+    const response = await worker.fetch(
+      request(`/v1/devices/${id}`, "DELETE", undefined, recipientToken),
+      fixture.env,
+    );
+    expect(response.status).toBe(200);
+  };
+
+  beforeEach(async () => {
+    fixture = await isolatedFixture();
+    await pg.query("UPDATE library SET state='uploading'");
+    await pg.query("INSERT INTO devices(id,name,refresh_hash) VALUES($1,'recipient','hash')", [
+      recipient,
+    ]);
+    recipientToken = await tokenFor(recipient);
+  });
+  afterEach(async () => {
+    await fixture.clean();
+  });
+
+  it("recovers an upload whose predecessor device row is absent", async () => {
+    await pg.query("DELETE FROM devices WHERE id=$1", [id]);
+    const original = await libraryRow();
+    const response = await recover(recipientToken);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ libraryId: id, deviceId: recipient });
+    expect(await libraryRow()).toEqual({ ...original, uploader_device_id: recipient });
+  });
+
+  it("requires a valid token for an active registered device", async () => {
+    await revokePredecessor();
+    const original = await libraryRow();
+    const before = databaseQueryCount;
+    expect((await recover()).status).toBe(401);
+    expect((await recover("not-signed")).status).toBe(401);
+    expect(databaseQueryCount).toBe(before);
+    expect((await recover(fixture.token)).status).toBe(401);
+    expect((await recover(await tokenFor(other))).status).toBe(401);
+    expect(await libraryRow()).toEqual(original);
+  });
+
+  it("rejects a requester revoked after the initial active-device check", async () => {
+    await revokePredecessor();
+    const original = await libraryRow();
+    const revokingDatabase: Database = {
+      async query<T>(sql: string, params: unknown[] = []) {
+        const result = await database.query<T>(sql, params);
+        if (sql.startsWith("SELECT id FROM devices WHERE") && params[0] === recipient) {
+          await pg.query("UPDATE devices SET revoked_at=now() WHERE id=$1", [recipient]);
+        }
+        return result;
+      },
+    };
+    expect((await recover(recipientToken, expected, { ...env, DB: revokingDatabase })).status).toBe(
+      401,
+    );
+    expect(await libraryRow()).toEqual(original);
+  });
+
+  it("validates both v1 UUIDs and a nonnegative safe integer sequence", async () => {
+    const original = await libraryRow();
+    for (const body of [
+      null,
+      {},
+      { ...expected, libraryId: "not-a-uuid" },
+      { ...expected, previousUploaderDeviceId: "22222222-2222-0222-8222-222222222222" },
+      ...[-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "0", null].map((expectedSeq) => ({
+        ...expected,
+        expectedSeq,
+      })),
+    ]) {
+      const response = await recover(recipientToken, body);
+      expect(response.status, JSON.stringify(body)).toBe(400);
+      expect(await response.json()).toMatchObject({ error: "input" });
+    }
+    expect(await libraryRow()).toEqual(original);
+  });
+
+  it("rejects an active predecessor and preserves the init conflict contract", async () => {
+    const original = await libraryRow();
+    for (const token of [recipientToken, fixture.token]) {
+      const recovery = await recover(token);
+      expect(recovery.status).toBe(409);
+      expect(await recovery.json()).toMatchObject({ error: "library" });
+    }
+    const init = await worker.fetch(
+      request("/v1/library/init", "POST", undefined, recipientToken),
+      fixture.env,
+    );
+    expect(init.status).toBe(409);
+    expect(await init.json()).toEqual({
+      error: "exists",
+      library: { libraryId: id, state: "uploading", seq: 0 },
+    });
+    expect(await libraryRow()).toEqual(original);
+  });
+
+  it("rejects mismatched library, sequence, predecessor, and state without resetting the upload", async () => {
+    await revokePredecessor();
+    await seedRecords(pg, 2);
+    const original = await libraryRow();
+    const records = () => pg.query("SELECT * FROM records ORDER BY seq");
+    const before = await records();
+    for (const body of [
+      { ...expected, expectedSeq: 2, libraryId: other },
+      { ...expected, expectedSeq: 1 },
+      { ...expected, expectedSeq: 3 },
+      { ...expected, expectedSeq: Number.MAX_SAFE_INTEGER },
+      { ...expected, expectedSeq: 2, previousUploaderDeviceId: other },
+    ]) {
+      expect((await recover(recipientToken, body)).status, JSON.stringify(body)).toBe(409);
+      expect(await libraryRow()).toEqual(original);
+      expect((await records()).rows).toEqual(before.rows);
+    }
+    await pg.query("UPDATE library SET state='ready'");
+    expect((await recover(recipientToken, { ...expected, expectedSeq: 2 })).status).toBe(409);
+    expect(await libraryRow()).toEqual({ ...original, state: "ready" });
+    expect((await records()).rows).toEqual(before.rows);
+    await pg.query("DELETE FROM library");
+    expect((await recover(recipientToken, { ...expected, expectedSeq: 2 })).status).toBe(409);
+    expect(await libraryRow()).toBeUndefined();
+    expect((await records()).rows).toEqual(before.rows);
+  });
+
+  it("rejects recovery when the upload advances after the caller reads the library", async () => {
+    const libraryResponse = await worker.fetch(
+      request("/v1/library", "GET", undefined, recipientToken),
+      fixture.env,
+    );
+    expect(libraryResponse.status).toBe(200);
+    const observed = (await libraryResponse.json()) as { libraryId: string; seq: number };
+    expect(observed).toMatchObject({ libraryId: id, seq: 0 });
+
+    const push = await worker.fetch(
+      request(
+        "/v1/push",
+        "POST",
+        {
+          libraryId: id,
+          batchId: "race-fixture",
+          rows: [
+            {
+              kind: "note",
+              id: other,
+              baseRev: 0,
+              digest,
+              row: { title: "synthetic race note", hlc: "synthetic clock", vv: { fixture: 1 } },
+            },
+          ],
+        },
+        fixture.token,
+      ),
+      fixture.env,
+    );
+    expect(push.status).toBe(200);
+    expect(await push.json()).toMatchObject({ head: { seq: 1 } });
+
+    const completedHash = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
+    const partialHash = "e086b1b9f0b678f455968e6ddea3ad75cd67fc629b46922bd2f839b84e64e145";
+    for (const [hash, size, data] of [
+      [completedHash, 2, "aGk="],
+      [partialHash, 3, "aGk="],
+    ] as const) {
+      const blob = await worker.fetch(
+        request(
+          `/v1/blobs/${hash}`,
+          "PUT",
+          { size, offset: 0, data, mime: "text/plain" },
+          fixture.token,
+        ),
+        fixture.env,
+      );
+      expect(blob.status).toBe(200);
+    }
+    await revokePredecessor();
+
+    const snapshot = async () => ({
+      library: await libraryRow(),
+      records: (await pg.query("SELECT * FROM records ORDER BY seq")).rows,
+      blobs: (await pg.query("SELECT * FROM blobs ORDER BY hash")).rows,
+    });
+    const before = await snapshot();
+    expect(before.library).toMatchObject({ uploader_device_id: id, seq: 1, state: "uploading" });
+    expect(before.records).toHaveLength(1);
+    expect(before.blobs).toHaveLength(2);
+
+    const recovery = await recover(recipientToken, { ...expected, expectedSeq: observed.seq });
+    expect(recovery.status).toBe(409);
+    expect(await recovery.json()).toMatchObject({ error: "library" });
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("preserves uploaded records and blobs and lets the recipient finish the upload", async () => {
+    const record = { title: "synthetic", hlc: "synthetic clock", vv: { fixture: 2 } };
+    const push = (token: string, noteId: string) =>
+      worker.fetch(
+        request(
+          "/v1/push",
+          "POST",
+          {
+            libraryId: id,
+            batchId: "fixture",
+            rows: [{ kind: "note", id: noteId, baseRev: 0, digest, row: record }],
+          },
+          token,
+        ),
+        fixture.env,
+      );
+    const completedHash = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
+    const partialHash = "e086b1b9f0b678f455968e6ddea3ad75cd67fc629b46922bd2f839b84e64e145";
+    const putBlob = (token: string, hash: string, size: number, offset: number, data: string) =>
+      worker.fetch(
+        request(`/v1/blobs/${hash}`, "PUT", { size, offset, data, mime: "text/plain" }, token),
+        fixture.env,
+      );
+    const firstPush = await push(fixture.token, id);
+    expect(firstPush.status).toBe(200);
+    expect(await firstPush.json()).toMatchObject({ head: { seq: 1 } });
+    const complete = await putBlob(fixture.token, completedHash, 2, 0, "aGk=");
+    expect(await complete.json()).toEqual({ offset: 2, complete: true });
+    const partial = await putBlob(fixture.token, partialHash, 3, 0, "aGk=");
+    expect(await partial.json()).toEqual({ offset: 2, complete: false });
+    await revokePredecessor();
+
+    const snapshot = async () => ({
+      library: await libraryRow(),
+      records: (await pg.query("SELECT * FROM records ORDER BY seq")).rows,
+      blobs: (await pg.query("SELECT * FROM blobs ORDER BY hash")).rows,
+    });
+    const before = await snapshot();
+    const body = { ...expected, expectedSeq: 1 };
+    const response = await recover(recipientToken, body);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ libraryId: id, deviceId: recipient });
+    expect(await snapshot()).toEqual({
+      ...before,
+      library: { ...before.library, uploader_device_id: recipient },
+    });
+    expect((await push(fixture.token, other)).status).toBe(401);
+    expect((await putBlob(fixture.token, partialHash, 3, 2, "WA==")).status).toBe(401);
+    const resumedBlob = await putBlob(recipientToken, partialHash, 3, 2, "WA==");
+    expect(resumedBlob.status).toBe(200);
+    expect(await resumedBlob.json()).toEqual({ offset: 3, complete: true });
+    const resumedPush = await push(recipientToken, other);
+    expect(resumedPush.status).toBe(200);
+    expect(await resumedPush.json()).toMatchObject({ head: { seq: 2 } });
+    expect((await recover(recipientToken, body)).status).toBe(409);
+    const ready = await worker.fetch(
+      request("/v1/library/ready", "POST", { libraryId: id }, recipientToken),
+      fixture.env,
+    );
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ libraryId: id });
+    expect((await recover(recipientToken, { ...body, expectedSeq: 2 })).status).toBe(409);
+  });
+
+  it("gives competing recipients one winner and accepts only the winner's exact-revision replay", async () => {
+    await revokePredecessor();
+    await pg.query("INSERT INTO devices(id,name,refresh_hash) VALUES($1,'other','hash')", [other]);
+    const tokens = [recipientToken, await tokenFor(other)];
+    const responses = await Promise.all(tokens.map((token) => recover(token)));
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const winner = responses.findIndex((response) => response.status === 200);
+    const winnerId = [recipient, other][winner];
+    const winnerBody = { libraryId: id, deviceId: winnerId };
+    expect(await responses[winner].json()).toEqual(winnerBody);
+    const transferred = await libraryRow();
+    expect(transferred).toMatchObject({ uploader_device_id: winnerId, seq: 0, state: "uploading" });
+    const loserToken = tokens[1 - winner];
+    expect((await recover(loserToken)).status).toBe(409);
+    expect((await recover(tokens[winner], { ...expected, expectedSeq: 1 })).status).toBe(409);
+    const activePredecessor = {
+      ...expected,
+      previousUploaderDeviceId: [recipient, other][1 - winner],
+    };
+    expect((await recover(tokens[winner], activePredecessor)).status).toBe(409);
+    const replay = await recover(tokens[winner]);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(winnerBody);
+    const blockedPush = await worker.fetch(
+      request("/v1/push", "POST", { libraryId: id, batchId: "fixture", rows: [] }, loserToken),
+      fixture.env,
+    );
+    expect(blockedPush.status).toBe(409);
+    const blockedReady = await worker.fetch(
+      request("/v1/library/ready", "POST", { libraryId: id }, loserToken),
+      fixture.env,
+    );
+    expect(blockedReady.status).toBe(409);
+    expect(await libraryRow()).toEqual(transferred);
   });
 });

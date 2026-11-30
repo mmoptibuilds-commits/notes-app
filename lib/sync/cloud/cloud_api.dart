@@ -5,15 +5,103 @@ import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+const cloudMaxRequestBytes = 256 * 1024;
+const cloudMaxPushRowBytes = 180 * 1024;
+const cloudMaxPushRows = 50;
+
+int cloudJsonSize(Object json) => utf8.encode(jsonEncode(json)).length;
+
+final _v1Id = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+);
+
+// Postgres emits lowercase UUIDs in v1 envelopes. Installed clients require
+// the envelope key to equal the row ID exactly.
+bool isCloudV1Id(String id) => id.length == 36 && _v1Id.hasMatch(id);
+
 enum CloudErrorKind {
   unauthorized,
   conflict,
   libraryMismatch,
+  libraryMissing,
+  libraryUploading,
   notFound,
   rateLimited,
   server,
   network,
   malformed,
+  pushRowTooLarge,
+  pushRowRejected,
+}
+
+enum CloudLibraryResponseClass {
+  missing,
+  wrongLibrary,
+  uploading,
+  conflict,
+  other,
+}
+
+CloudLibraryResponseClass classifyCloudLibraryResponse({
+  required String method,
+  required Uri uri,
+  required int statusCode,
+  required Map<String, Object?>? body,
+  String? expectedLibraryId,
+}) {
+  final error = body?['error'];
+  final message = body?['message'];
+  if (statusCode == 404 && error == 'library' && message == 'No library') {
+    return CloudLibraryResponseClass.missing;
+  }
+  if (statusCode >= 200 && statusCode < 300 && body != null) {
+    final library = body['library'];
+    final head = body['head'];
+    if (body.containsKey('libraryId') && body['libraryId'] == null ||
+        library is Map &&
+            library.containsKey('libraryId') &&
+            library['libraryId'] == null ||
+        head is Map &&
+            head.containsKey('libraryId') &&
+            head['libraryId'] == null) {
+      return CloudLibraryResponseClass.missing;
+    }
+    if (expectedLibraryId != null &&
+        body['libraryId'] is String &&
+        body['libraryId'] != expectedLibraryId) {
+      return CloudLibraryResponseClass.wrongLibrary;
+    }
+  }
+  if (method == 'POST' &&
+      uri.path == '/v1/library/init' &&
+      statusCode == 409 &&
+      error == 'exists') {
+    final library = body?['library'];
+    if (library == null || library is! Map || library['libraryId'] == null) {
+      return CloudLibraryResponseClass.missing;
+    }
+    return library['state'] == 'uploading'
+        ? CloudLibraryResponseClass.uploading
+        : CloudLibraryResponseClass.conflict;
+  }
+  if (statusCode == 409 && error == 'library') {
+    return switch (message) {
+      'Wrong library' when method == 'POST' && uri.path == '/v1/push' =>
+        CloudLibraryResponseClass.wrongLibrary,
+      'Library is uploading' ||
+      'Only the uploader can upload during initialization' =>
+        CloudLibraryResponseClass.uploading,
+      'Upload recovery unavailable' ||
+      'Library unavailable' => CloudLibraryResponseClass.conflict,
+      _ => CloudLibraryResponseClass.other,
+    };
+  }
+  if (statusCode == 409 &&
+      error == 'conflict' &&
+      body?.containsKey('conflicts') == true) {
+    return CloudLibraryResponseClass.conflict;
+  }
+  return CloudLibraryResponseClass.other;
 }
 
 class CloudApiException implements Exception {
@@ -198,6 +286,16 @@ class CloudPushItem {
   };
 }
 
+Map<String, Object?> cloudPushBody(
+  String libraryId,
+  String batchId,
+  List<CloudPushItem> rows,
+) => {
+  'libraryId': libraryId,
+  'batchId': batchId,
+  'rows': [for (final row in rows) row.toJson()],
+};
+
 class CloudPushResult {
   const CloudPushResult(this.kind, this.id, this.rev, this.seq, this.unchanged);
   final String kind, id;
@@ -215,6 +313,11 @@ abstract interface class CloudApi {
   Future<Map<String, Object?>> head();
   Future<CloudLibraryInfo> library();
   Future<Map<String, Object?>> initLibrary();
+  Future<Map<String, Object?>> recoverUpload(
+    String libraryId,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  );
   Future<void> markReady(String libraryId);
   Future<CloudChanges> changes(
     String libraryId,
@@ -308,6 +411,30 @@ class HttpCloudApi implements CloudApi {
   Future<Map<String, Object?>> initLibrary() =>
       _json('POST', '/v1/library/init', body: {});
   @override
+  Future<Map<String, Object?>> recoverUpload(
+    String libraryId,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    final json = await _json(
+      'POST',
+      '/v1/library/recover-upload',
+      body: {
+        'libraryId': libraryId,
+        'expectedSeq': expectedSeq,
+        'previousUploaderDeviceId': previousUploaderDeviceId,
+      },
+    );
+    if (json['libraryId'] != libraryId || json['deviceId'] is! String) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Cloud returned an invalid upload recovery response.',
+      );
+    }
+    return json;
+  }
+
+  @override
   Future<void> markReady(String libraryId) async {
     await _json('POST', '/v1/library/ready', body: {'libraryId': libraryId});
   }
@@ -325,6 +452,7 @@ class HttpCloudApi implements CloudApi {
         'GET',
         '/v1/changes',
         query: {'since': '$since', 'limit': '$limit', 'maxBytes': '$maxBytes'},
+        expectedLibraryId: libraryId,
       );
     } on CloudApiException catch (e) {
       if (!e.message.contains('row exceeds')) rethrow;
@@ -336,6 +464,7 @@ class HttpCloudApi implements CloudApi {
           'limit': '$limit',
           'maxBytes': '${256 * 1024}',
         },
+        expectedLibraryId: libraryId,
       );
     }
     if (j['libraryId'] is! String ||
@@ -372,14 +501,22 @@ class HttpCloudApi implements CloudApi {
     String batchId,
     List<CloudPushItem> rows,
   ) async {
+    if (rows.length > cloudMaxPushRows) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Cloud request has too many records.',
+      );
+    }
+    if (rows.any((item) => cloudJsonSize(item.row) > cloudMaxPushRowBytes)) {
+      throw const CloudApiException(
+        CloudErrorKind.pushRowTooLarge,
+        'A cloud push record exceeds the size limit.',
+      );
+    }
     final j = await _json(
       'POST',
       '/v1/push',
-      body: {
-        'libraryId': libraryId,
-        'batchId': batchId,
-        'rows': [for (final r in rows) r.toJson()],
-      },
+      body: cloudPushBody(libraryId, batchId, rows),
     );
     return [
       for (final r in j['results'] as List)
@@ -538,12 +675,115 @@ class HttpCloudApi implements CloudApi {
     bool auth = true,
     Map<String, String>? query,
     Object? body,
-  }) => _request(method, _uri(path, query), auth: auth, body: body);
+    String? expectedLibraryId,
+  }) => _request(
+    method,
+    _uri(path, query),
+    auth: auth,
+    body: body,
+    expectedLibraryId: expectedLibraryId,
+  );
+
+  Future<CloudLibraryResponseClass> _classifyLibraryResponse({
+    required String method,
+    required Uri uri,
+    required int statusCode,
+    required Map<String, Object?>? responseBody,
+    required Object? requestBody,
+    required CloudSession? session,
+    required String? expectedLibraryId,
+  }) async {
+    final classification = classifyCloudLibraryResponse(
+      method: method,
+      uri: uri,
+      statusCode: statusCode,
+      body: responseBody,
+      expectedLibraryId: expectedLibraryId,
+    );
+    final ambiguousStateError =
+        statusCode == 409 &&
+        (uri.path == '/v1/library/recover-upload' ||
+            uri.path == '/v1/library/ready') &&
+        classification == CloudLibraryResponseClass.conflict;
+    final ambiguousPushMismatch =
+        statusCode == 409 &&
+        method == 'POST' &&
+        uri.path == '/v1/push' &&
+        responseBody?['message'] == 'Wrong library';
+    if (!ambiguousPushMismatch && !ambiguousStateError) {
+      return classification;
+    }
+
+    final requestedLibraryId = requestBody is Map
+        ? requestBody['libraryId']
+        : null;
+    CloudLibraryInfo current;
+    try {
+      current = await library();
+    } on CloudApiException catch (error) {
+      if (error.kind == CloudErrorKind.libraryMissing) {
+        return CloudLibraryResponseClass.missing;
+      }
+      rethrow;
+    }
+    if (requestedLibraryId is String &&
+        current.libraryId != requestedLibraryId) {
+      return CloudLibraryResponseClass.wrongLibrary;
+    }
+    final deviceId = session?.deviceId ?? (await sessions.read())?.deviceId;
+    if (current.state == 'uploading' && current.uploaderDeviceId != deviceId) {
+      return CloudLibraryResponseClass.uploading;
+    }
+    return classification;
+  }
+
+  CloudApiException _libraryStateException(
+    CloudLibraryResponseClass classification,
+    Map<String, Object?>? body, {
+    Duration? retryAfter,
+  }) {
+    final (kind, message) = switch (classification) {
+      CloudLibraryResponseClass.missing => (
+        CloudErrorKind.libraryMissing,
+        'The linked cloud library is missing.',
+      ),
+      CloudLibraryResponseClass.wrongLibrary => (
+        CloudErrorKind.libraryMismatch,
+        'The linked cloud library has changed.',
+      ),
+      CloudLibraryResponseClass.uploading => (
+        CloudErrorKind.libraryUploading,
+        'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
+      ),
+      CloudLibraryResponseClass.conflict => (
+        CloudErrorKind.conflict,
+        body?['error'] == 'conflict'
+            ? 'Cloud records changed on another device.'
+            : 'Cloud library state changed on another device.',
+      ),
+      CloudLibraryResponseClass.other => (
+        CloudErrorKind.malformed,
+        'Cloud returned an invalid library response.',
+      ),
+    };
+    final conflicts = body?['conflicts'];
+    return CloudApiException(
+      kind,
+      message,
+      currentRows: [
+        if (kind == CloudErrorKind.conflict && conflicts is List)
+          for (final row in conflicts) row as Map<String, Object?>,
+      ],
+      retryAfter: retryAfter,
+    );
+  }
+
   Future<Map<String, Object?>> _request(
     String method,
     Uri uri, {
     bool auth = true,
     Object? body,
+    String? expectedLibraryId,
   }) async {
     if (uri.userInfo.isNotEmpty ||
         (uri.scheme != 'https' &&
@@ -564,62 +804,117 @@ class HttpCloudApi implements CloudApi {
       }
       result = await _bounded(_send(method, uri, body, session));
     }
+    final decoded = _tryJson(result.bytes);
     if (result.statusCode < 200 || result.statusCode >= 300) {
-      final decoded = _tryJson(result.bytes);
+      final classification = await _classifyLibraryResponse(
+        method: method,
+        uri: uri,
+        statusCode: result.statusCode,
+        responseBody: decoded,
+        requestBody: body,
+        session: session,
+        expectedLibraryId: expectedLibraryId,
+      );
+      if (classification != CloudLibraryResponseClass.other) {
+        final conflicts = decoded?['conflicts'];
+        if (classification == CloudLibraryResponseClass.conflict &&
+            conflicts != null &&
+            (conflicts is! List ||
+                conflicts.any((row) => row is! Map<String, Object?>))) {
+          throw const CloudApiException(
+            CloudErrorKind.malformed,
+            'Cloud returned an invalid conflict response.',
+          );
+        }
+        throw _libraryStateException(
+          classification,
+          decoded,
+          retryAfter: result.retryAfter == null
+              ? null
+              : _parseRetryAfter(result.retryAfter!),
+        );
+      }
       final err = decoded?['error'];
+      final push = method == 'POST' && uri.path == '/v1/push';
       final kind = switch (result.statusCode) {
+        400
+            when push &&
+                err == 'input' &&
+                decoded?['message'] == 'Invalid record' =>
+          CloudErrorKind.pushRowRejected,
         401 =>
           err == 'auth'
               ? CloudErrorKind.unauthorized
               : CloudErrorKind.malformed,
         404 => CloudErrorKind.notFound,
         409 => CloudErrorKind.conflict,
+        413 when push && err == 'row_too_large' =>
+          CloudErrorKind.pushRowTooLarge,
         429 => CloudErrorKind.rateLimited,
         >= 500 => CloudErrorKind.server,
         _ => CloudErrorKind.malformed,
       };
-      final emptyLibraryLookup =
-          method == 'GET' &&
-          uri.path == '/v1/library' &&
-          result.statusCode == 404;
-      final errorKind = err == 'library' && !emptyLibraryLookup
-          ? CloudErrorKind.libraryMismatch
-          : kind;
+      final conflicts = decoded?['conflicts'];
+      if (kind == CloudErrorKind.conflict &&
+          conflicts != null &&
+          (conflicts is! List ||
+              conflicts.any((row) => row is! Map<String, Object?>))) {
+        throw const CloudApiException(
+          CloudErrorKind.malformed,
+          'Cloud returned an invalid conflict response.',
+        );
+      }
       throw CloudApiException(
-        errorKind,
-        err == 'row_too_large'
+        kind,
+        err == 'row_too_large' && !push
             ? 'Cloud change row exceeds the requested page size.'
             : err == 'devices'
             ? 'Five devices already use cloud sync. Remove one in Cloud sync settings first.'
-            : switch (errorKind) {
+            : switch (kind) {
                 CloudErrorKind.unauthorized =>
                   'You are signed out of cloud sync.',
                 CloudErrorKind.conflict =>
                   'Cloud records changed on another device.',
                 CloudErrorKind.libraryMismatch =>
                   'The linked cloud library has changed.',
+                CloudErrorKind.libraryMissing =>
+                  'The linked cloud library is missing.',
+                CloudErrorKind.libraryUploading => 'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
                 CloudErrorKind.notFound =>
                   'The requested cloud item was not found.',
                 CloudErrorKind.rateLimited => 'Cloud sync is temporarily busy.',
                 CloudErrorKind.server =>
                   'Cloud sync is temporarily unavailable.',
+                CloudErrorKind.pushRowTooLarge =>
+                  'A cloud push record exceeds the size limit.',
                 _ => 'Cloud request could not be completed.',
               },
         currentRows: [
-          for (final r in decoded?['conflicts'] as List? ?? const [])
-            if (r is Map) r.cast<String, Object?>(),
+          if (kind == CloudErrorKind.conflict && conflicts is List)
+            for (final row in conflicts) row as Map<String, Object?>,
         ],
         retryAfter: result.retryAfter == null
             ? null
             : _parseRetryAfter(result.retryAfter!),
       );
     }
-    final decoded = _tryJson(result.bytes);
     if (decoded == null || result.mime != 'application/json') {
       throw const CloudApiException(
         CloudErrorKind.malformed,
         'Cloud returned an invalid response.',
       );
+    }
+    final classification = await _classifyLibraryResponse(
+      method: method,
+      uri: uri,
+      statusCode: result.statusCode,
+      responseBody: decoded,
+      requestBody: body,
+      session: session,
+      expectedLibraryId: expectedLibraryId,
+    );
+    if (classification != CloudLibraryResponseClass.other) {
+      throw _libraryStateException(classification, decoded);
     }
     return decoded;
   }
@@ -635,7 +930,8 @@ class HttpCloudApi implements CloudApi {
     try {
       final total = Stopwatch()..start();
       final encodedBody = body == null ? null : jsonEncode(body);
-      if (encodedBody != null && utf8.encode(encodedBody).length > 256 * 1024) {
+      if (encodedBody != null &&
+          utf8.encode(encodedBody).length > cloudMaxRequestBytes) {
         throw const CloudApiException(
           CloudErrorKind.malformed,
           'Cloud request is too large.',

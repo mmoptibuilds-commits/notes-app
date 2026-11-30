@@ -446,4 +446,52 @@ void main() {
       c.id,
     );
   });
+
+  test('cloudAttachmentMetadata lists data state and dangling links', () {
+    expect(repo.cloudAttachmentMetadata(), isEmpty);
+    final stored = repo.putAttachment(
+      Uint8List.fromList([9, 8, 7]),
+      'image/png',
+    );
+    final storedHash = stored.substring(4);
+    final placeholderHash = 'b' * 64;
+    final danglingHash = 'a' * 64;
+    repo.createNote(
+      title: 'refs',
+      body: jsonEncode([
+        {
+          'insert': {'image': 'att:$placeholderHash'},
+        },
+        {
+          'insert': {'image': 'att:$danglingHash'},
+        },
+        {'insert': '\n'},
+      ]),
+    );
+    db.transaction(() {
+      db.execute('DELETE FROM attachments WHERE hash = ?', [danglingHash]);
+    });
+    final meta = repo.cloudAttachmentMetadata();
+    final expectedOrder = [danglingHash, placeholderHash, storedHash]..sort();
+    expect(meta.map((e) => e.hash).toList(), expectedOrder);
+    final byHash = {for (final item in meta) item.hash: item};
+    expect(byHash[danglingHash], (
+      hash: danglingHash,
+      mime: '',
+      size: 0,
+      hasData: false,
+    ));
+    expect(byHash[placeholderHash], (
+      hash: placeholderHash,
+      mime: '',
+      size: 0,
+      hasData: false,
+    ));
+    expect(byHash[storedHash], (
+      hash: storedHash,
+      mime: 'image/png',
+      size: 3,
+      hasData: true,
+    ));
+  });
 }

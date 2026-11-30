@@ -1312,6 +1312,74 @@ describe("v1 upload recovery", () => {
     expect((await records()).rows).toEqual(before.rows);
   });
 
+  it("rejects recovery when the upload advances after the caller reads the library", async () => {
+    const libraryResponse = await worker.fetch(
+      request("/v1/library", "GET", undefined, recipientToken),
+      fixture.env,
+    );
+    expect(libraryResponse.status).toBe(200);
+    const observed = (await libraryResponse.json()) as { libraryId: string; seq: number };
+    expect(observed).toMatchObject({ libraryId: id, seq: 0 });
+
+    const push = await worker.fetch(
+      request(
+        "/v1/push",
+        "POST",
+        {
+          libraryId: id,
+          batchId: "race-fixture",
+          rows: [
+            {
+              kind: "note",
+              id: other,
+              baseRev: 0,
+              digest,
+              row: { title: "synthetic race note", hlc: "synthetic clock", vv: { fixture: 1 } },
+            },
+          ],
+        },
+        fixture.token,
+      ),
+      fixture.env,
+    );
+    expect(push.status).toBe(200);
+    expect(await push.json()).toMatchObject({ head: { seq: 1 } });
+
+    const completedHash = "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4";
+    const partialHash = "e086b1b9f0b678f455968e6ddea3ad75cd67fc629b46922bd2f839b84e64e145";
+    for (const [hash, size, data] of [
+      [completedHash, 2, "aGk="],
+      [partialHash, 3, "aGk="],
+    ] as const) {
+      const blob = await worker.fetch(
+        request(
+          `/v1/blobs/${hash}`,
+          "PUT",
+          { size, offset: 0, data, mime: "text/plain" },
+          fixture.token,
+        ),
+        fixture.env,
+      );
+      expect(blob.status).toBe(200);
+    }
+    await revokePredecessor();
+
+    const snapshot = async () => ({
+      library: await libraryRow(),
+      records: (await pg.query("SELECT * FROM records ORDER BY seq")).rows,
+      blobs: (await pg.query("SELECT * FROM blobs ORDER BY hash")).rows,
+    });
+    const before = await snapshot();
+    expect(before.library).toMatchObject({ uploader_device_id: id, seq: 1, state: "uploading" });
+    expect(before.records).toHaveLength(1);
+    expect(before.blobs).toHaveLength(2);
+
+    const recovery = await recover(recipientToken, { ...expected, expectedSeq: observed.seq });
+    expect(recovery.status).toBe(409);
+    expect(await recovery.json()).toMatchObject({ error: "library" });
+    expect(await snapshot()).toEqual(before);
+  });
+
   it("preserves uploaded records and blobs and lets the recipient finish the upload", async () => {
     const record = { title: "synthetic", hlc: "synthetic clock", vv: { fixture: 2 } };
     const push = (token: string, noteId: string) =>

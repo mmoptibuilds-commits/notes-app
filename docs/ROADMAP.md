@@ -39,6 +39,18 @@ Workspace authorization must apply to notes, search, folders, Trash, history, me
 - Finish all autonomous work before requesting consolidated manual device checks. Owner approval is required for merges, signing/publication, production deployment and installs on owner devices; preserve existing release procedures.
 - Update product, architecture, decisions and tests with behavior changes. Do not mark tasks complete without evidence. Keep version numbers and updater trust intact.
 
+## v1.3.3 integration sequence
+
+Candidate code `dd11eb6` on `codex/v133-setup` passed all local gates and independent review (see [handovers/v1.3.3.md](handovers/v1.3.3.md)). The release-completion gates above still apply. Remaining steps, in order, each needing the owner's approval where stated:
+
+1. Push `codex/v133-setup` and open a draft PR against `main`; GitHub CI must pass on the PR head.
+2. Owner review and merge into `main` (owner approval).
+3. Deploy the Worker to the test Worker, verify, then production (owner approval). No Neon migration is added.
+4. Android release signing and build, consolidated manual device checks including the new cloud screens (owner approval).
+5. Tag `v1.3.3`, publish, install on owner devices, record distribution (owner approval).
+
+v1.4.0 implementation stays closed until these complete. The existing `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish` branches are not part of v1.3.3.
+
 ## Beyond v2.0 and open placement
 
 Editable tables after editor stabilization; offline iPhone web after online version; Android tablet-specific layout after Windows and iPad; calendar export; recovery keys after backup improvements; advanced agent task assignment; rich link previews on request plus opt-in automation; broader self-hosted sync packaging. English only. No app lock, screenshot shield, slash commands, Google Keep import, encrypted legacy Notebook import or new LAN features. No automated agent launching under the current requirements.

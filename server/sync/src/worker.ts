@@ -338,6 +338,41 @@ async function route(req: Request, env: Env): Promise<Response> {
     } catch {}
     return json({ libraryId: id, deviceId: auth.dev });
   }
+  if (path === "/v1/library/recover-upload" && method === "POST") {
+    const b = await parseJson(req);
+    if (
+      !b ||
+      !uuid(b.libraryId) ||
+      !uuid(b.previousUploaderDeviceId) ||
+      !Number.isSafeInteger(b.expectedSeq) ||
+      b.expectedSeq < 0
+    )
+      return fail("input", "Invalid upload recovery request", 400);
+    const params = [b.libraryId, b.expectedSeq, b.previousUploaderDeviceId, auth.dev];
+    const transfer = await database.query<{ id: string }>(
+      `UPDATE library SET uploader_device_id=$4::uuid
+      WHERE singleton AND id=$1::uuid AND seq=$2::bigint AND state='uploading'
+        AND uploader_device_id=$3::uuid
+        AND EXISTS (SELECT 1 FROM devices WHERE id=$4::uuid AND revoked_at IS NULL FOR SHARE)
+        AND NOT EXISTS (SELECT 1 FROM devices WHERE id=$3::uuid AND revoked_at IS NULL)
+      RETURNING id`,
+      params,
+    );
+    if (transfer.rows[0]) return json({ libraryId: transfer.rows[0].id, deviceId: auth.dev });
+
+    // A fresh read also sees a competing transfer that committed while the UPDATE waited.
+    const replay = await database.query<{ id: string | null }>(
+      `SELECT l.id FROM devices d LEFT JOIN library l
+        ON l.singleton AND l.id=$1::uuid AND l.seq=$2::bigint AND l.state='uploading'
+        AND l.uploader_device_id=d.id
+        AND NOT EXISTS (SELECT 1 FROM devices WHERE id=$3::uuid AND revoked_at IS NULL)
+      WHERE d.id=$4::uuid AND d.revoked_at IS NULL`,
+      params,
+    );
+    if (!replay.rows[0]) return fail("auth", "Device revoked", 401);
+    if (!replay.rows[0].id) return fail("library", "Upload recovery unavailable", 409);
+    return json({ libraryId: replay.rows[0].id, deviceId: auth.dev });
+  }
   if (path === "/v1/library/ready" && method === "POST") {
     const b = await parseJson(req);
     if (!uuid(b.libraryId)) return fail("input", "Invalid library id", 400);

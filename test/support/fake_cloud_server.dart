@@ -20,6 +20,7 @@ class FakeCloudServer implements CloudApi {
   int requestCount = 0;
   int headCalls = 0, changesCalls = 0, pushCalls = 0;
   int blobPutCalls = 0;
+  int? blobCheckCallsAtReady;
   final pushBodySizes = <int>[];
   final blobPutOffsets = <(String, int)>[];
   final blobCheckCalls = <List<String>>[];
@@ -28,6 +29,7 @@ class FakeCloudServer implements CloudApi {
   int? failAtRequest;
   int? failStatusAtRequest;
   String? failRetryAfter;
+  Duration? failNextChangesRetryAfter;
   bool dropNextPushResponse = false;
   bool duplicateChanges = false;
   bool reverseChanges = false;
@@ -332,6 +334,7 @@ class FakeCloudServer implements CloudApi {
         'Cloud library is unavailable.',
       );
     }
+    blobCheckCallsAtReady = blobCheckCalls.length;
     state = 'ready';
   }
 
@@ -344,6 +347,14 @@ class FakeCloudServer implements CloudApi {
   }) async {
     changesCalls++;
     await _before();
+    if (failNextChangesRetryAfter case final retryAfter?) {
+      failNextChangesRetryAfter = null;
+      throw CloudApiException(
+        CloudErrorKind.rateLimited,
+        'Injected changes failure.',
+        retryAfter: retryAfter,
+      );
+    }
     if (id != libraryId) {
       throw const CloudApiException(
         CloudErrorKind.libraryMismatch,

@@ -56,17 +56,15 @@ void main() {
       );
       addTearDown(service.dispose);
       final report = await service.inspectForJoin();
-      final firstJoinRequest = server.requestCount + 6;
-      server
-        ..failStatusAtRequest = firstJoinRequest
-        ..failRetryAfter = '45';
+      server.failNextChangesRetryAfter = const Duration(seconds: 45);
 
       await service.join(report);
 
       expect(targetDb.getMeta('cloud.library_id'), server.libraryId);
       expect(targetDb.getMeta('cloud.pull_seq'), isNull);
       final retry = timers.singleWhere(
-        (timer) => timer.duration == const Duration(seconds: 45),
+        (timer) =>
+            timer.isActive && timer.duration == const Duration(seconds: 45),
       );
       expect(service.status.needsAttention, isTrue);
       final changesAfterFailure = server.changesCalls;

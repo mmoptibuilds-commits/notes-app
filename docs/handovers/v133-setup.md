@@ -15,10 +15,14 @@ are synthetic; no live backend was used.
 
 - Branch: `codex/v133-setup`
 - Worktree: `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`
-- Base and current `HEAD`: `5257ea143f0f8f11cac9c9eee01dc7c3f033ad0e`
-- Candidate commit SHA: none; the brief prohibited Git metadata writes.
+- Original setup base: `5257ea143f0f8f11cac9c9eee01dc7c3f033ad0e`
+- Fix round 1 base and current `HEAD`: `56fbcea0149537e9669a0a47c418b926810ec5b1`
+- Candidate commit SHA: none; the brief prohibits Git metadata writes.
 
-## Changed files
+## Files from initial setup implementation
+
+This list describes the earlier setup candidate at the fix-round base; the
+round 1 worktree diff is listed below.
 
 - `lib/sync/cloud/cloud_api.dart`
 - `lib/sync/cloud/cloud_service.dart`
@@ -67,28 +71,47 @@ authorized cloud screen scope.
 
 ## Verification
 
-The configured Flutter SDK path could not write its cache stamps in this
-restricted environment. Commands below used a writable wrapper/mirror at
-`/tmp/notes-v133-flutter` with the repository's cached SDK packages.
+The configured Flutter SDK launcher could not write its cache stamps. Commands
+used the writable wrapper/mirror at `/tmp/notes-v133-flutter`, with
+`/home/mmoptibuilds/development/flutter/bin` also on `PATH`. Loopback was
+available for these runs.
 
 | Check | Result |
 |---|---|
+| `flutter test --no-pub test/sync/cloud/cloud_service_test.dart test/sync/cloud/matrix_join_test.dart` | Passed after fixes: all 45 tests. Re-run after formatting and the final lint-only assignment cleanup. |
+| Full `flutter test --no-pub` | Passed once: 1,788 passed, 7 skipped. This run preceded the final cascade-to-assignment style cleanup in the retry test; focused tests and analysis passed afterward. One skip reports no release build output. |
 | `dart format lib test tool` | Passed; final run formatted 255 files, 0 changed. |
 | `flutter analyze --no-pub` | Passed: `No issues found!`. |
 | `git diff --check` | Passed. |
-| Focused cloud service, join matrix, HTTP API and cloud screen tests | Attempted. Flutter could not bind its test server to `127.0.0.1` (`Operation not permitted`, port `0`), so the test files did not load. |
-| Full `flutter test --no-pub` | Attempted once as requested. The same denied loopback bind prevented all test files from loading; 123 files were reported as load failures. |
 
-The focused test blocker is environmental, before test execution. Re-run the
-focused and full suites in an environment that permits Flutter's local test
-server sockets. No Worker checks were needed because `server/sync` was not
-changed. Manual narrow/wide, theme, keyboard and accessibility review remains
-unverified; the relink confirmation widget test is present but could not launch
-under the socket restriction.
+No Worker checks were needed because `server/sync` was not changed. No live
+backend was used. Manual narrow/wide, theme, keyboard and accessibility review
+remains unverified; it is outside this fix round.
+
+## Fix round 1
+
+The initial focused run reproduced all six coordinator failures on the assigned
+base. Each was caused by a test fixture or assertion mismatch; production sync
+code did not need changes. The corrected tests pass without relaxing the
+intended safety, retry, issue-retention, or batching coverage.
+
+| Reported failure | Root cause and correction | Result |
+|---|---|---|
+| Recovery resumed a partial attachment at offset 0 and the key did not match | `putAttachment()` returns an editor source using `att:<sha256>`, while cloud blob keys use the bare SHA-256. The fixture seeded and expected the prefixed key. It now seeds and checks the stored hash while keeping the embed source prefixed. | Recovery resumes at offset 2 and completes the blob. |
+| Ready-library recovery did not throw | The loop label was `ready library`, but setup compared it with `ready`, so the test actually created an uploading library. Setup now derives readiness from the exact label. | The ready library is refused with no recovery call, blob checks, or pushes. |
+| 100-hash upload check observed `[100, 100]` | The assertion included the immediate steady-state sync check that runs after `markReady`. The fake now records the blob-check count at that phase boundary; initial-upload batching is asserted before ready, and every request is still checked against the 100-hash maximum. | Initial upload observes `[100]` for 100 unique hashes and `[100, 1]` for 101. |
+| Partial offset equal to declared size was accepted | As in the recovery fixture, the test seeded `partialBlobs` with the `att:` source string rather than the bare hash, so the fake reported the blob missing. The fixture now seeds the bare hash. | Upload rejects the offset as malformed before any blob or row write. |
+| First-upload `pushRowTooLarge` retained issue count was 0 | The durable issue was recorded as `oversized`; `CloudStatus.quarantinedRows` intentionally excludes oversized rows, which have their own `oversizedRows` count. The assertion now checks the matching category for each rejection kind. | Oversized and rejected rows both remain durable and surfaced in their respective status counts. |
+| Join retry test expected a null pull cursor but got `1` | A brittle global request offset failed after the first pull had advanced. The fake now injects a one-shot Retry-After directly at the next `changes` call. The timer assertion also selects the active 45-second timer instead of a canceled timer retained by the fake clock. | First join pull retains its cursor on failure, waits 45 seconds, then succeeds. |
+
+Round 1 worktree diff: `test/support/fake_cloud_server.dart`,
+`test/sync/cloud/cloud_service_test.dart`, `test/sync/cloud/matrix_join_test.dart`,
+and this handover. No source or Worker files changed.
 
 ## Risks and next steps
 
-- Runtime regressions remain possible until the blocked Flutter suites run.
+- The full suite passed; manual narrow/wide, theme, keyboard and accessibility
+  review remains unverified as noted above.
 - Review the full diff, then stage and commit it from the coordinator's workflow
   and have an independent reviewer inspect that exact commit.
 - If UI review is available, verify relink counts and confirmation at phone and

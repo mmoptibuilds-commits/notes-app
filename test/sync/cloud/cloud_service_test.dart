@@ -20,14 +20,15 @@ void main() {
       addTearDown(db.close);
       final repo = NoteRepository(db);
       final bytes = Uint8List.fromList([1, 2, 3, 4]);
-      final hash = repo.putAttachment(bytes, 'image/test');
+      final source = repo.putAttachment(bytes, 'image/test');
+      final hash = source.substring(attachmentScheme.length);
       const noteId = 'd0000000-0000-4000-8000-000000000088';
       repo.createNote(
         id: noteId,
         title: 'synthetic recovery',
         body: jsonEncode([
           {
-            'insert': {'image': hash},
+            'insert': {'image': source},
           },
           {'insert': '\n'},
         ]),
@@ -151,12 +152,13 @@ void main() {
         id: 'd0000000-0000-4000-8000-000000000086',
         title: 'synthetic local note',
       );
+      final isReadyLibrary = state == 'ready library';
       final server = FakeCloudServer(deviceId: 'replacement-device')
-        ..state = state == 'ready' ? 'ready' : 'uploading'
-        ..uploaderDeviceId = state == 'ready'
+        ..state = isReadyLibrary ? 'ready' : 'uploading'
+        ..uploaderDeviceId = isReadyLibrary
             ? 'replacement-device'
             : 'old-device';
-      if (state == 'active uploader') server.activeDeviceIds.add('old-device');
+      if (!isReadyLibrary) server.activeDeviceIds.add('old-device');
       final dir = await Directory.systemTemp.createTemp('notes-upload-owner-');
       addTearDown(() => dir.delete(recursive: true));
       final service = CloudService(
@@ -183,16 +185,13 @@ void main() {
 
       expect(
         server.uploaderDeviceId,
-        state == 'ready' ? 'replacement-device' : 'old-device',
+        isReadyLibrary ? 'replacement-device' : 'old-device',
       );
-      expect(server.state, state == 'ready' ? 'ready' : 'uploading');
+      expect(server.state, isReadyLibrary ? 'ready' : 'uploading');
       expect(server.records, isEmpty);
       expect(server.pushCalls, 0);
       expect(server.blobCheckCalls, isEmpty);
-      expect(
-        server.recoveryCalls,
-        state == 'active uploader' ? hasLength(1) : isEmpty,
-      );
+      expect(server.recoveryCalls, isReadyLibrary ? isEmpty : hasLength(1));
       expect(db.getMeta('cloud.library_id'), isNull);
     });
   }
@@ -251,19 +250,25 @@ void main() {
         }
 
         await service.uploadLibrary(await service.createVerifiedBackup());
+        final uploadCheckCount = server.blobCheckCallsAtReady;
+        expect(uploadCheckCount, isNotNull);
+        final uploadChecks = server.blobCheckCalls
+            .take(uploadCheckCount!)
+            .toList();
         expect(
-          server.blobCheckCalls.map((call) => call.length).toList(),
+          uploadChecks.map((call) => call.length).toList(),
           expectedCalls[count],
           reason: '$count unique hashes, including a reused attachment',
         );
+        expect(uploadChecks.expand((call) => call).toSet(), hasLength(count));
         expect(
-          server.blobCheckCalls.expand((call) => call).toSet(),
-          hasLength(count),
-        );
-        expect(
-          server.blobCheckCalls.expand((call) => call).length,
+          uploadChecks.expand((call) => call).length,
           count,
           reason: 'reused attachments are checked once',
+        );
+        expect(
+          server.blobCheckCalls.every((call) => call.length <= 100),
+          isTrue,
         );
       }
     },
@@ -330,13 +335,14 @@ void main() {
       addTearDown(db.close);
       final repo = NoteRepository(db);
       final bytes = Uint8List.fromList([1, 2, 3, 4]);
-      final hash = repo.putAttachment(bytes, 'image/test');
+      final source = repo.putAttachment(bytes, 'image/test');
+      final hash = source.substring(attachmentScheme.length);
       repo.createNote(
         id: 'd0000000-0000-4000-8000-000000000202',
         title: 'synthetic invalid partial',
         body: jsonEncode([
           {
-            'insert': {'image': hash},
+            'insert': {'image': source},
           },
           {'insert': '\n'},
         ]),
@@ -434,7 +440,13 @@ void main() {
       expect(repo.getNote(rejectedId), isNotNull);
       expect(db.getMeta('cloud.push_issue.note:$rejectedId'), isNotNull);
       expect(service.status.needsAttention, isTrue);
-      expect(service.status.quarantinedRows, 1);
+      if (rejection == CloudErrorKind.pushRowTooLarge) {
+        expect(service.status.oversizedRows, 1);
+        expect(service.status.quarantinedRows, 0);
+      } else {
+        expect(service.status.oversizedRows, 0);
+        expect(service.status.quarantinedRows, 1);
+      }
       expect(server.pushCalls, greaterThan(1));
     });
   }

@@ -139,6 +139,34 @@ void main() {
     },
   );
 
+  test(
+    'upload recovery sends the expected library revision and old owner',
+    () async {
+      final server = FakeCloudServer(deviceId: 'new-device')
+        ..libraryId = 'library-id'
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'old-device'
+        ..seq = 7;
+      final url = await server.startHttpServer();
+      addTearDown(server.closeHttpServer);
+      final sessions = MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'new-device',
+          access: 'test-access',
+          accessExp: 9999999999,
+          refresh: 'test-refresh',
+        );
+      final api = HttpCloudApi(baseUrl: url, sessions: sessions);
+      addTearDown(api.close);
+
+      final result = await api.recoverUpload('library-id', 7, 'old-device');
+
+      expect(result, {'libraryId': 'library-id', 'deviceId': 'new-device'});
+      expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
+      expect(server.uploaderDeviceId, 'new-device');
+    },
+  );
+
   test('an authenticated POST with a body carries its bearer header', () async {
     // Regression: the authorization header used to be set after the body was
     // written, which fails with "HTTP headers are not mutable" on a real server.

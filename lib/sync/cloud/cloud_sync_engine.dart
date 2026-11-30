@@ -714,8 +714,9 @@ class CloudSyncEngine {
     String Function(int) batchId,
     Set<int> completed,
     Map<(String, String), int> attempts,
-    Set<(String, String)> deferred,
-  ) async {
+    Set<(String, String)> deferred, {
+    bool applyConflicts = true,
+  }) async {
     final items = [for (final row in batch.rows) row.item];
     late final List<CloudPushResult> results;
     try {
@@ -724,6 +725,7 @@ class CloudSyncEngine {
     } on CloudApiException catch (e) {
       _checkActive();
       if (e.kind == CloudErrorKind.conflict) {
+        if (!applyConflicts) rethrow;
         await _applyConflicts(
           library,
           items,
@@ -765,6 +767,7 @@ class CloudSyncEngine {
           completed,
           attempts,
           deferred,
+          applyConflicts: applyConflicts,
         )) {
           return false;
         }
@@ -774,6 +777,27 @@ class CloudSyncEngine {
     savePushResults(items, results);
     completed.addAll(batch.rows.map((row) => row.seq));
     return true;
+  }
+
+  /// Pushes one first-upload batch through the same row isolation and durable
+  /// issue handling used by regular sync. Upload conflicts abort without
+  /// applying remote rows to the local library.
+  Future<Set<int>> sendUploadBatch(
+    String library,
+    CloudPushBatch batch,
+    String Function(int) batchId,
+  ) async {
+    final completed = <int>{};
+    await _sendBatch(
+      library,
+      batch,
+      batchId,
+      completed,
+      <(String, String), int>{},
+      <(String, String)>{},
+      applyConflicts: false,
+    );
+    return completed;
   }
 
   void savePushResults(

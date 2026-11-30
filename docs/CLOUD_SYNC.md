@@ -155,6 +155,7 @@ A record is one note row or one folder row exactly as the app serializes it
 | `GET /v1/head` | yes | **no** | `{libraryId|null, state, seq}` from the Coordinator |
 | `GET /v1/library` | yes | yes | `{libraryId, state, createdAt, seq, counts:{notes,folders,blobs}, uploaderDeviceId}` or 404 when none |
 | `POST /v1/library/init` | yes | yes | `{libraryId, deviceId}`: creates the singleton in state `uploading`; 409 with the existing library if there is one |
+| `POST /v1/library/recover-upload` | yes | yes | `{libraryId, expectedSeq, previousUploaderDeviceId}`: safely transfers an interrupted upload to the requesting device without resetting its data |
 | `POST /v1/library/ready` | yes | yes | `{libraryId}`: `uploading` to `ready` (joiners require `ready`) |
 | `GET /v1/changes?since=&limit=&maxBytes=` | yes | yes | records with `seq > since`, ascending; `{libraryId, rows, next, more, head}`; defaults 50 rows / 256 KiB, maximum 100 / 256 KiB |
 | `POST /v1/push` | yes | yes | section 3.5 |
@@ -307,9 +308,11 @@ Every step is idempotent: replaying a pull page or a push batch changes nothing.
 Progress is persisted after each page or batch. Local saves never wait for the
 network: the engine runs asynchronously, reads and writes only through
 `NoteRepository` / `AppDatabase.transaction`, and a failing sync never blocks or
-fails an editor save. Network errors back off (30 s, 2 min, 10 min, 30 min), but
-the first head poll that succeeds after a failure syncs at once, and a manual
-**Sync now** always tries immediately.
+fails an editor save. Network errors back off (30 s, 2 min, 10 min, 30 min);
+server `Retry-After` delays replace the backoff for that failure. Head polls,
+local-edit debounce, queued follow-up runs and lifecycle resume do not bypass an
+active retry deadline. **Sync now** explicitly clears the deadline and tries
+immediately.
 
 ### 5.3 Triggers (`CloudService`, a `ChangeNotifier`)
 
@@ -332,14 +335,45 @@ state are per device.
   then `library/init`, blobs, folders and notes using the same exact UTF-8 push
   batching and incompatible/oversized deferral rules as regular sync (progress
   persisted; resumable after a crash or lost connection), then `library/ready`.
+  Initial-upload push batches use the regular sync row-isolation rule too: an
+  explicit `row_too_large` or invalid-record rejection is split until the bad
+  row is isolated and durably surfaced, while accepted rows progress. On resume,
+  the client checks that the remote manifest is a subset of the verified local
+  snapshot before continuing. If the library is still `uploading` under another
+  device, it requests `recover-upload` with that library's exact ID, sequence
+  and current uploader ID. The Worker transfers ownership only if the sequence
+  and uploader still match, the predecessor is revoked or absent, and the
+  requesting device is active. The client refreshes the library and confirms
+  the transfer before storing the library ID locally. The route changes only
+  the uploader; records, blobs, sequence and cached head remain intact. A ready
+  library cannot be taken over.
 * **Join** (every other device): read-only dry run first. Compare
   `GET /manifest` with local rows by `(kind, id, digest)`, check attachment
-  references (`blobs/check` for every hash local notes reference), and folder
+  references (`blobs/check` for every hash local notes reference, in deduplicated
+  groups of at most 100 hashes), and folder
   references. Report counts only (identical, only here, only on server,
   differing, missing attachments). Only an exact match may join; on any mismatch
   nothing is written, both copies stay as they are, and the screen shows the
   report. Joining writes bookkeeping only (`cloud_notes`, cursors), then pulls.
   An empty device joins by pulling.
+
+**Re-link** is separate from join and is offered when the library ID already
+stored on this device no longer matches the account's current library. A
+read-only check compares local rows with the ready library, recognizes saved
+cloud bases for pending local edits, checks folder references and verifies
+attachments are either remotely complete or available locally. The user sees
+counts and must confirm. Confirmation repeats the check, then atomically changes
+the library ID and pull cursor, stores bases for exact rows, and preserves the
+push watermark or rewinds it to include verified pending rows. Local pending
+edits are then pushed by normal sync. Any unresolved row, unavailable
+attachment, library change during the check, or local edit during the check
+blocks re-linking without changing the local library.
+
+Blob checks deduplicate hashes and send at most 100 per request for upload,
+join and re-link. Responses are checked for hashes outside the request, overlap
+between missing and partial results, and invalid partial offsets. A partial
+offset must be nonnegative and less than the expected attachment size; malformed
+responses stop the operation instead of being treated as upload progress.
 
 Run the live integration check against an isolated test Worker with
 `CLOUD_LIVE_URL=https://<test-worker> flutter test test/live/cloud_live_test.dart`.

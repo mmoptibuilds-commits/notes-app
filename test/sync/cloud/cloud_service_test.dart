@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notes/data/app_database.dart';
@@ -12,6 +13,432 @@ import 'package:notes/sync/cloud/record_digest.dart';
 import '../../support/fake_cloud_server.dart';
 
 void main() {
+  test(
+    'upload recovery compares rows and resumes a partial attachment',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final bytes = Uint8List.fromList([1, 2, 3, 4]);
+      final hash = repo.putAttachment(bytes, 'image/test');
+      const noteId = 'd0000000-0000-4000-8000-000000000088';
+      repo.createNote(
+        id: noteId,
+        title: 'synthetic recovery',
+        body: jsonEncode([
+          {
+            'insert': {'image': hash},
+          },
+          {'insert': '\n'},
+        ]),
+      );
+      final row = repo.getRecord(noteId)!.toJson();
+      final server = FakeCloudServer(deviceId: 'replacement-device')
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'retired-device'
+        ..seq = 1
+        ..records['note:$noteId'] = CloudRecord(
+          kind: 'note',
+          id: noteId,
+          rev: 1,
+          seq: 1,
+          digest: recordDigest(row),
+          row: row,
+        )
+        ..seedPartialBlob(
+          hash,
+          bytes.sublist(0, 2),
+          'image/test',
+          bytes.length,
+        );
+      final dir = await Directory.systemTemp.createTemp(
+        'notes-upload-recovery-',
+      );
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'replacement-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      await service.uploadLibrary(await service.createVerifiedBackup());
+
+      expect(server.recoveryCalls, [('test-library', 1, 'retired-device')]);
+      expect(server.uploaderDeviceId, 'replacement-device');
+      expect(server.blobPutOffsets, [(hash, 2)]);
+      expect(server.blobs[hash], bytes);
+      expect(server.state, 'ready');
+      expect(db.getMeta('cloud.library_id'), 'test-library');
+    },
+  );
+
+  test(
+    'upload recovery refuses a different cloud row before ownership transfer',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      const noteId = 'd0000000-0000-4000-8000-000000000087';
+      repo.createNote(id: noteId, title: 'local synthetic version');
+      final remoteRow = {
+        ...repo.getRecord(noteId)!.toJson(),
+        'title': 'different cloud synthetic version',
+      };
+      final server = FakeCloudServer(deviceId: 'replacement-device')
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'retired-device'
+        ..seq = 1
+        ..records['note:$noteId'] = CloudRecord(
+          kind: 'note',
+          id: noteId,
+          rev: 1,
+          seq: 1,
+          digest: recordDigest(remoteRow),
+          row: remoteRow,
+        );
+      final dir = await Directory.systemTemp.createTemp('notes-upload-diff-');
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'replacement-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      await expectLater(
+        service.uploadLibrary(await service.createVerifiedBackup()),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.conflict)
+              .having((e) => e.message, 'message', contains('does not match')),
+        ),
+      );
+
+      expect(server.recoveryCalls, isEmpty);
+      expect(server.uploaderDeviceId, 'retired-device');
+      expect(db.getMeta('cloud.library_id'), isNull);
+      expect(repo.getNote(noteId)?.title, 'local synthetic version');
+    },
+  );
+
+  for (final state in ['active uploader', 'ready library']) {
+    test('upload recovery refuses a $state library', () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000086',
+        title: 'synthetic local note',
+      );
+      final server = FakeCloudServer(deviceId: 'replacement-device')
+        ..state = state == 'ready' ? 'ready' : 'uploading'
+        ..uploaderDeviceId = state == 'ready'
+            ? 'replacement-device'
+            : 'old-device';
+      if (state == 'active uploader') server.activeDeviceIds.add('old-device');
+      final dir = await Directory.systemTemp.createTemp('notes-upload-owner-');
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'replacement-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      await expectLater(
+        service.uploadLibrary(await service.createVerifiedBackup()),
+        throwsA(isA<CloudApiException>()),
+      );
+
+      expect(
+        server.uploaderDeviceId,
+        state == 'ready' ? 'replacement-device' : 'old-device',
+      );
+      expect(server.state, state == 'ready' ? 'ready' : 'uploading');
+      expect(server.records, isEmpty);
+      expect(server.pushCalls, 0);
+      expect(server.blobCheckCalls, isEmpty);
+      expect(
+        server.recoveryCalls,
+        state == 'active uploader' ? hasLength(1) : isEmpty,
+      );
+      expect(db.getMeta('cloud.library_id'), isNull);
+    });
+  }
+
+  test(
+    'initial upload checks distinct attachment hashes in batches of 100',
+    () async {
+      final expectedCalls = <int, List<int>>{
+        0: [],
+        100: [100],
+        101: [100, 1],
+      };
+      for (final count in [0, 100, 101]) {
+        final db = AppDatabase.open(null);
+        addTearDown(db.close);
+        final repo = NoteRepository(db);
+        final server = FakeCloudServer()..state = 'empty';
+        final sessions = MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          );
+        final dir = await Directory.systemTemp.createTemp(
+          'notes-upload-hashes-',
+        );
+        addTearDown(() => dir.delete(recursive: true));
+        final service = CloudService(
+          repo: repo,
+          api: server,
+          sessions: sessions,
+          dataDir: dir.path,
+          deviceName: 'Synthetic',
+          loginLauncher: null,
+          unavailable: false,
+        );
+        addTearDown(service.dispose);
+
+        if (count > 0) {
+          final hashes = [
+            for (var i = 0; i < count; i++)
+              repo.putAttachment(Uint8List.fromList([i + 1]), 'image/test'),
+          ];
+          repo.createNote(
+            id: 'd0000000-0000-4000-8000-${count.toString().padLeft(12, '0')}',
+            title: 'synthetic attachments',
+            body: jsonEncode([
+              for (final hash in [...hashes, hashes.first])
+                {
+                  'insert': {'image': hash},
+                },
+              {'insert': '\n'},
+            ]),
+          );
+        }
+
+        await service.uploadLibrary(await service.createVerifiedBackup());
+        expect(
+          server.blobCheckCalls.map((call) => call.length).toList(),
+          expectedCalls[count],
+          reason: '$count unique hashes, including a reused attachment',
+        );
+        expect(
+          server.blobCheckCalls.expand((call) => call).toSet(),
+          hasLength(count),
+        );
+        expect(
+          server.blobCheckCalls.expand((call) => call).length,
+          count,
+          reason: 'reused attachments are checked once',
+        );
+      }
+    },
+  );
+
+  test(
+    'join checks 101 distinct hashes once each and counts partial blobs',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final hashes = [
+        for (var i = 1; i <= 101; i++)
+          repo.putAttachment(Uint8List.fromList([i, 255 - i]), 'image/test'),
+      ];
+      repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000201',
+        title: 'synthetic reused attachments',
+        body: jsonEncode([
+          for (final hash in [...hashes, hashes.first])
+            {
+              'insert': {'image': hash},
+            },
+          {'insert': '\n'},
+        ]),
+      );
+      final server = FakeCloudServer()
+        ..seedPartialBlob(
+          hashes.first,
+          Uint8List.fromList([1]),
+          'image/test',
+          2,
+        );
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore(),
+        dataDir: '',
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      final report = await service.inspectForJoin();
+
+      expect(server.blobCheckCalls.map((call) => call.length).toList(), [
+        100,
+        1,
+      ]);
+      expect(
+        server.blobCheckCalls.expand((call) => call).toSet(),
+        hasLength(101),
+      );
+      expect(server.blobCheckCalls.expand((call) => call).length, 101);
+      expect(report.missingAttachments, 101);
+    },
+  );
+
+  test(
+    'upload rejects a partial attachment offset at its declared size',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final bytes = Uint8List.fromList([1, 2, 3, 4]);
+      final hash = repo.putAttachment(bytes, 'image/test');
+      repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000202',
+        title: 'synthetic invalid partial',
+        body: jsonEncode([
+          {
+            'insert': {'image': hash},
+          },
+          {'insert': '\n'},
+        ]),
+      );
+      final server = FakeCloudServer()
+        ..state = 'empty'
+        ..partialBlobs[hash] = bytes.length;
+      final dir = await Directory.systemTemp.createTemp('notes-upload-offset-');
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      await expectLater(
+        service.uploadLibrary(await service.createVerifiedBackup()),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.malformed)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('invalid attachment upload offset'),
+              ),
+        ),
+      );
+      expect(server.blobPutCalls, 0);
+      expect(server.records, isEmpty);
+    },
+  );
+
+  for (final rejection in [
+    CloudErrorKind.pushRowRejected,
+    CloudErrorKind.pushRowTooLarge,
+  ]) {
+    test('first upload isolates and retains $rejection for one row', () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      const rejectedId = 'd0000000-0000-4000-8000-000000000099';
+      for (var i = 1; i <= 3; i++) {
+        repo.createNote(
+          id: i == 3 ? rejectedId : 'd0000000-0000-4000-8000-00000000000$i',
+          title: 'synthetic $i',
+        );
+      }
+      final server = FakeCloudServer()
+        ..state = 'empty'
+        ..pushFault = (items) => items.any((item) => item.id == rejectedId)
+            ? CloudApiException(rejection, 'Injected row rejection.')
+            : null;
+      final dir = await Directory.systemTemp.createTemp('notes-upload-reject-');
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+
+      await service.uploadLibrary(await service.createVerifiedBackup());
+
+      expect(server.state, 'ready');
+      expect(
+        server.records.keys,
+        contains('note:d0000000-0000-4000-8000-000000000001'),
+      );
+      expect(
+        server.records.keys,
+        contains('note:d0000000-0000-4000-8000-000000000002'),
+      );
+      expect(server.records.keys, isNot(contains('note:$rejectedId')));
+      expect(repo.getNote(rejectedId), isNotNull);
+      expect(db.getMeta('cloud.push_issue.note:$rejectedId'), isNotNull);
+      expect(service.status.needsAttention, isTrue);
+      expect(service.status.quarantinedRows, 1);
+      expect(server.pushCalls, greaterThan(1));
+    });
+  }
+
   test('first upload splits at the same UTF-8 push limit', () async {
     final db = AppDatabase.open(null);
     addTearDown(db.close);
@@ -71,6 +498,83 @@ void main() {
     expect(server.pushBodySizes, hasLength(2));
     expect(server.pushBodySizes, everyElement(lessThanOrEqualTo(256 * 1024)));
   });
+
+  test(
+    'a Retry-After upload failure keeps the confirmed upload resumable',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000085',
+        title: 'synthetic upload retry',
+      );
+      final server = FakeCloudServer()
+        ..state = 'empty'
+        ..pushFault = (_) => CloudApiException(
+          CloudErrorKind.rateLimited,
+          'Cloud is temporarily busy.',
+          retryAfter: const Duration(seconds: 45),
+        );
+      final dir = await Directory.systemTemp.createTemp('notes-upload-retry-');
+      addTearDown(() => dir.delete(recursive: true));
+      var now = DateTime.utc(2026, 1, 1);
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+        clock: () => now,
+      );
+      addTearDown(service.dispose);
+      final backup = await service.createVerifiedBackup();
+
+      await expectLater(
+        service.uploadLibrary(backup),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.rateLimited)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                const Duration(seconds: 45),
+              ),
+        ),
+      );
+      expect(server.state, 'uploading');
+      expect(server.records, isEmpty);
+      expect(server.pushCalls, 1);
+      expect(db.getMeta('cloud.phase'), 'uploading');
+
+      await expectLater(
+        service.uploadLibrary(backup),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.retryAfter,
+            'retryAfter',
+            const Duration(seconds: 45),
+          ),
+        ),
+      );
+      expect(server.pushCalls, 1);
+
+      now = now.add(const Duration(seconds: 45));
+      server.pushFault = null;
+      await service.uploadLibrary(backup);
+
+      expect(server.state, 'ready');
+      expect(server.records, hasLength(1));
+    },
+  );
 
   test('polling pulls only on head advance and local edits debounce', () async {
     final db = AppDatabase.open(null);
@@ -158,6 +662,105 @@ void main() {
   });
 
   test(
+    'a linked library mismatch stops sync and preserves local rows',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final note = repo.createNote(title: 'local synthetic note');
+      final server = FakeCloudServer()..libraryId = 'replacement-library';
+      db.transaction(() {
+        db.setMeta('cloud.library_id', 'old-library');
+        db.setMeta('cloud.enabled', 'on');
+      });
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'a',
+            accessExp: 1,
+            refresh: 'r',
+          ),
+        dataDir: '',
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+      final sequence = db.currentSeq;
+
+      await service.start();
+
+      expect(service.needsRelink, isTrue);
+      expect(service.status.lastError, contains('Re-link before syncing'));
+      expect(db.getMeta('cloud.library_id'), 'old-library');
+      expect(db.currentSeq, sequence);
+      expect(repo.getNote(note.id)?.title, 'local synthetic note');
+      expect(db.select('SELECT * FROM cloud_notes'), isEmpty);
+    },
+  );
+
+  test(
+    'a head poll surfaces library mismatch and stops its poll timer',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      final timers = <_ManualTimer>[];
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'a',
+            accessExp: 1,
+            refresh: 'r',
+          ),
+        dataDir: '',
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+        timerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback);
+          timers.add(timer);
+          return timer;
+        },
+        periodicTimerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback, periodic: true);
+          timers.add(timer);
+          return timer;
+        },
+      );
+      addTearDown(service.dispose);
+      await service.start();
+      final poll = timers.singleWhere((t) => t.duration == cloudPollVisible);
+      final localSequence = db.currentSeq;
+      server.libraryId = 'replacement-library';
+
+      poll.fire();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+
+      expect(service.needsRelink, isTrue);
+      expect(
+        service.status.lastError,
+        contains('linked cloud library has changed'),
+      );
+      expect(poll.isActive, isFalse);
+      expect(db.getMeta('cloud.library_id'), 'test-library');
+      expect(db.currentSeq, localSequence);
+      expect(db.select('SELECT * FROM cloud_notes'), isEmpty);
+    },
+  );
+
+  test(
     'retry delays progress through the backoff ladder and reset on success',
     () async {
       final db = AppDatabase.open(null);
@@ -175,6 +778,7 @@ void main() {
           refresh: 'r',
         );
       final timers = <_ManualTimer>[];
+      var now = DateTime.utc(2026, 1, 1);
       final service = CloudService(
         repo: repo,
         api: server,
@@ -183,6 +787,7 @@ void main() {
         deviceName: 'Synthetic',
         loginLauncher: null,
         unavailable: false,
+        clock: () => now,
         timerFactory: (duration, callback) {
           final timer = _ManualTimer(duration, callback);
           timers.add(timer);
@@ -204,12 +809,14 @@ void main() {
       expect(retry.duration, const Duration(seconds: 30));
       for (final seconds in [120, 600, 1800]) {
         server.failStatusAtRequest = server.requestCount + 1;
+        now = now.add(retry.duration);
         retry.fire();
         await Future<void>.delayed(const Duration(milliseconds: 5));
         retry = timers.last;
         expect(retry.duration, Duration(seconds: seconds));
       }
       server.failStatusAtRequest = null;
+      now = now.add(retry.duration);
       retry.fire();
       await Future<void>.delayed(const Duration(milliseconds: 5));
       server.failStatusAtRequest = server.requestCount + 1;
@@ -381,21 +988,94 @@ void main() {
       },
     );
 
-    test('the first poll that succeeds after failures syncs without waiting for the backoff', () async {
+    test(
+      'a successful head poll does not bypass an active retry deadline',
+      () async {
+        await open();
+        server.failStatusAtRequest = server.requestCount + 1;
+        repo.createNote(title: 'edited while offline');
+        timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
+        await settle();
+        final retry = timers.last;
+        expect(retry.duration, const Duration(seconds: 30));
+        expect(server.records, isEmpty);
+        server.failStatusAtRequest = null;
+        final headCalls = server.headCalls;
+        timers.singleWhere((t) => t.duration == cloudPollVisible).fire();
+        await settle();
+        expect(server.headCalls, headCalls + 1);
+        expect(server.records, isEmpty);
+        expect(retry.isActive, isTrue);
+        now = now.add(const Duration(seconds: 30));
+        retry.fire();
+        await settle();
+        expect(server.records, hasLength(1));
+        expect(retry.isActive, isFalse);
+      },
+    );
+
+    test('honors Retry-After while allowing explicit Sync now', () async {
       await open();
-      server.failStatusAtRequest = server.requestCount + 1;
-      repo.createNote(title: 'edited while offline');
+      server
+        ..failStatusAtRequest = server.requestCount + 1
+        ..failRetryAfter = '45';
+      repo.createNote(title: 'retry-after synthetic note');
       timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
       await settle();
       final retry = timers.last;
-      expect(retry.duration, const Duration(seconds: 30));
+      expect(retry.duration, const Duration(seconds: 45));
       expect(server.records, isEmpty);
-      server.failStatusAtRequest = null;
+
+      now = now.add(const Duration(seconds: 20));
       timers.singleWhere((t) => t.duration == cloudPollVisible).fire();
       await settle();
+      expect(server.records, isEmpty);
+      expect(retry.isActive, isTrue);
+
+      await service.syncNow();
       expect(server.records, hasLength(1));
       expect(retry.isActive, isFalse);
     });
+
+    test(
+      'queued reruns and app resume keep the active retry deadline',
+      () async {
+        await open(android: true);
+        server
+          ..responseDelay = const Duration(milliseconds: 30)
+          ..failAtRequest = server.requestCount + 1;
+        final before = server.requestCount;
+        repo.createNote(title: 'first queued edit');
+        timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        repo.createNote(title: 'second queued edit');
+        timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        expect(server.requestCount, before + 1);
+        expect(server.records, isEmpty);
+        final retry = timers.lastWhere(
+          (t) => t.duration == const Duration(seconds: 30),
+        );
+        expect(retry.isActive, isTrue);
+
+        await service.lifecycleChanged(resumed: false, paused: true);
+        now = now.add(const Duration(seconds: 10));
+        await service.lifecycleChanged(resumed: true, paused: false);
+        expect(server.requestCount, before + 1);
+        expect(server.records, isEmpty);
+        final resumedRetry = timers.lastWhere(
+          (t) => t.duration == const Duration(seconds: 20),
+        );
+        now = now.add(const Duration(seconds: 20));
+        resumedRetry.fire();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(server.records, hasLength(2));
+
+        await service.stop();
+        expect(timers.every((timer) => !timer.isActive), isTrue);
+      },
+    );
 
     test('a minimised or backgrounded window polls less often', () async {
       await open();

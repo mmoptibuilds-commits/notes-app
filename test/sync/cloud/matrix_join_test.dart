@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notes/data/editor_draft.dart';
 import 'package:notes/data/note_repository.dart';
 import 'package:notes/sync/cloud/cloud_api.dart';
+import 'package:notes/sync/cloud/cloud_service.dart';
 import 'package:notes/sync/cloud/cloud_sync_engine.dart';
 import 'package:notes/sync/cloud/record_digest.dart';
 
@@ -11,6 +14,198 @@ import '../../support/fake_cloud_server.dart';
 import 'matrix2_support.dart';
 
 void main() {
+  test(
+    'retryable first join pull honors Retry-After after a healthy head',
+    () async {
+      final sourceDb = matrixDb();
+      final targetDb = matrixDb();
+      addTearDown(sourceDb.close);
+      addTearDown(targetDb.close);
+      final source = NoteRepository(sourceDb);
+      final target = NoteRepository(targetDb);
+      source.createNote(title: 'synthetic join target', id: matrixId1);
+      final server = FakeCloudServer();
+      sourceDb.transaction(
+        () => sourceDb.setMeta('cloud.library_id', server.libraryId),
+      );
+      await CloudSyncEngine(source, server).sync();
+      cloneServerRowsTo(server, target);
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      var now = DateTime.utc(2026, 1, 1);
+      final timers = <_MatrixTimer>[];
+      final service = CloudService(
+        repo: target,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+        clock: () => now,
+        timerFactory: (duration, callback) {
+          final timer = _MatrixTimer(duration, callback);
+          timers.add(timer);
+          return timer;
+        },
+        periodicTimerFactory: (duration, callback) {
+          final timer = _MatrixTimer(duration, callback, periodic: true);
+          timers.add(timer);
+          return timer;
+        },
+      );
+      addTearDown(service.dispose);
+      final report = await service.inspectForJoin();
+      final firstJoinRequest = server.requestCount + 6;
+      server
+        ..failStatusAtRequest = firstJoinRequest
+        ..failRetryAfter = '45';
+
+      await service.join(report);
+
+      expect(targetDb.getMeta('cloud.library_id'), server.libraryId);
+      expect(targetDb.getMeta('cloud.pull_seq'), isNull);
+      final retry = timers.singleWhere(
+        (timer) => timer.duration == const Duration(seconds: 45),
+      );
+      expect(service.status.needsAttention, isTrue);
+      final changesAfterFailure = server.changesCalls;
+      now = now.add(const Duration(seconds: 44));
+      timers.singleWhere((timer) => timer.duration == cloudPollVisible).fire();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(server.changesCalls, changesAfterFailure);
+      expect(retry.isActive, isTrue);
+
+      now = now.add(const Duration(seconds: 1));
+      retry.fire();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(targetDb.getMeta('cloud.pull_seq'), '1');
+      expect(target.getNote(matrixId1)?.title, 'synthetic join target');
+      expect(service.status.needsAttention, isFalse);
+    },
+  );
+
+  test(
+    'compatible re-link replays pending edits and preserves editor drafts',
+    () async {
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(title: 'agreed base', id: matrixId1);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      await CloudSyncEngine(repo, server).sync();
+      final current = repo.getNote(matrixId1)!;
+      repo.saveContent(
+        matrixId1,
+        title: 'pending local edit',
+        body: jsonEncode([
+          {'insert': 'pending local edit\n'},
+        ]),
+        base: current.contentVv,
+      );
+      repo.savePendingEditorDraft(
+        const PendingEditorDraft(
+          id: 'synthetic-draft',
+          noteId: matrixId1,
+          folderId: null,
+          title: 'draft survives re-link',
+          body: '[{"insert":"draft survives re-link\\n"}]',
+          baseVv: '{}',
+          updatedAt: matrixEpoch,
+        ),
+      );
+      final oldLibrary = server.libraryId;
+      server.libraryId = 'replacement-library';
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: repo,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+
+      await service.start();
+      expect(service.needsRelink, isTrue);
+      expect(db.getMeta('cloud.library_id'), oldLibrary);
+      final beforeCheck = fullDatabaseDump(db);
+      final report = await service.inspectForRelink();
+      expect(report.compatible, isTrue);
+      expect(report.pendingEdits, 1);
+      expect(fullDatabaseDump(db), beforeCheck);
+
+      await service.relink(report);
+
+      expect(db.getMeta('cloud.library_id'), 'replacement-library');
+      expect(repo.getNote(matrixId1)?.title, 'pending local edit');
+      expect(
+        server.records['note:$matrixId1']?.row['title'],
+        'pending local edit',
+      );
+      expect(server.records['note:$matrixId1']?.rev, 2);
+      expect(repo.pendingEditorDrafts().single.title, 'draft survives re-link');
+      expect(service.needsRelink, isFalse);
+    },
+  );
+
+  test(
+    'unsafe re-link is rejected without changing the local database',
+    () async {
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(title: 'local base', id: matrixId1);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      await CloudSyncEngine(repo, server).sync();
+      final prior = server.records['note:$matrixId1']!;
+      final changedRow = {...prior.row, 'title': 'unrelated cloud version'};
+      server
+        ..libraryId = 'replacement-library'
+        ..seq = prior.seq + 1
+        ..records['note:$matrixId1'] = CloudRecord(
+          kind: 'note',
+          id: matrixId1,
+          rev: prior.rev + 1,
+          seq: prior.seq + 1,
+          digest: recordDigest(changedRow),
+          row: changedRow,
+        );
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: repo,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+      await service.start();
+      final report = await service.inspectForRelink();
+      expect(report.compatible, isFalse);
+      final before = fullDatabaseDump(db);
+
+      await expectLater(service.relink(report), throwsA(isA<StateError>()));
+
+      expect(fullDatabaseDump(db), before);
+      expect(db.getMeta('cloud.library_id'), 'test-library');
+      expect(repo.getNote(matrixId1)?.title, 'local base');
+      expect(
+        server.records['note:$matrixId1']?.row['title'],
+        'unrelated cloud version',
+      );
+    },
+  );
+
   test('matching copies join and stale reports are re-inspected', () async {
     final sourceDb = matrixDb();
     final peerDb = matrixDb();
@@ -334,5 +529,24 @@ void main() {
       );
       expect(server.blobs.keys.toList()..sort(), blobsBefore, reason: mismatch);
     });
+  }
+}
+
+class _MatrixTimer implements Timer {
+  _MatrixTimer(this.duration, this.callback, {this.periodic = false});
+  final Duration duration;
+  final void Function() callback;
+  final bool periodic;
+  bool _active = true;
+  @override
+  bool get isActive => _active;
+  @override
+  int get tick => 0;
+  @override
+  void cancel() => _active = false;
+  void fire() {
+    if (!_active) return;
+    if (!periodic) _active = false;
+    callback();
   }
 }

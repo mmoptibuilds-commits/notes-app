@@ -22,6 +22,9 @@ class FakeCloudServer implements CloudApi {
   int blobPutCalls = 0;
   final pushBodySizes = <int>[];
   final blobPutOffsets = <(String, int)>[];
+  final blobCheckCalls = <List<String>>[];
+  final recoveryCalls = <(String, int, String)>[];
+  final activeDeviceIds = <String>{};
   int? failAtRequest;
   int? failStatusAtRequest;
   String? failRetryAfter;
@@ -76,6 +79,23 @@ class FakeCloudServer implements CloudApi {
             response.write(
               jsonEncode({'libraryId': libraryId, 'state': state, 'seq': seq}),
             );
+          }
+        } else if (request.uri.path == '/v1/library/recover-upload' &&
+            request.method == 'POST') {
+          if (request.headers.value(HttpHeaders.authorizationHeader) !=
+              'Bearer test-access') {
+            response.statusCode = HttpStatus.unauthorized;
+            response.write(jsonEncode(_error('auth', 'Sign in.')));
+          } else {
+            final body = (jsonDecode(
+              await utf8.decoder.bind(request).join(),
+            ) as Map).cast<String, Object?>();
+            final recovered = await recoverUpload(
+              body['libraryId'] as String,
+              body['expectedSeq'] as int,
+              body['previousUploaderDeviceId'] as String,
+            );
+            response.write(jsonEncode(recovered));
           }
         } else if (request.uri.path == '/v1/auth/refresh' &&
             request.method == 'POST') {
@@ -132,7 +152,14 @@ class FakeCloudServer implements CloudApi {
             '${e.retryAfter!.inSeconds}',
           );
         }
-        response.write(jsonEncode(_error('injected', e.message)));
+        response.write(
+          jsonEncode(
+            _error(
+              e.kind == CloudErrorKind.libraryMismatch ? 'library' : 'injected',
+              e.message,
+            ),
+          ),
+        );
       }
       await response.close();
     });
@@ -142,6 +169,13 @@ class FakeCloudServer implements CloudApi {
   Future<void> closeHttpServer() async {
     await _httpServer?.close(force: true);
     _httpServer = null;
+  }
+
+  void seedPartialBlob(String hash, Uint8List data, String mime, int size) {
+    _blobParts[hash] = Uint8List.fromList(data);
+    _blobMimes[hash] = mime;
+    _blobSizes[hash] = size;
+    partialBlobs[hash] = data.length;
   }
 
   Future<void> _before() async {
@@ -227,6 +261,12 @@ class FakeCloudServer implements CloudApi {
   @override
   Future<CloudLibraryInfo> library() async {
     await _before();
+    if (state == 'empty') {
+      throw const CloudApiException(
+        CloudErrorKind.notFound,
+        'No cloud library exists.',
+      );
+    }
     return CloudLibraryInfo(
       libraryId: libraryId,
       state: state,
@@ -249,6 +289,33 @@ class FakeCloudServer implements CloudApi {
       );
     }
     state = 'uploading';
+    uploaderDeviceId = deviceId;
+    return {'libraryId': libraryId, 'deviceId': deviceId};
+  }
+
+  @override
+  Future<Map<String, Object?>> recoverUpload(
+    String id,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    await _before();
+    recoveryCalls.add((id, expectedSeq, previousUploaderDeviceId));
+    final transferring =
+        uploaderDeviceId == previousUploaderDeviceId &&
+        !activeDeviceIds.contains(previousUploaderDeviceId);
+    final replaying =
+        uploaderDeviceId == deviceId &&
+        !activeDeviceIds.contains(previousUploaderDeviceId);
+    if (id != libraryId ||
+        expectedSeq != seq ||
+        state != 'uploading' ||
+        (!transferring && !replaying)) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMismatch,
+        'The cloud upload changed or is still owned by an active device.',
+      );
+    }
     uploaderDeviceId = deviceId;
     return {'libraryId': libraryId, 'deviceId': deviceId};
   }
@@ -448,6 +515,7 @@ class FakeCloudServer implements CloudApi {
     List<String> hashes,
   ) async {
     await _before();
+    blobCheckCalls.add(List.of(hashes));
     if (hashes.length > 100) {
       throw const CloudApiException(
         CloudErrorKind.malformed,

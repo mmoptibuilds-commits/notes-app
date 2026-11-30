@@ -736,9 +736,12 @@ uploading, ready and paused. While active it polls the Durable Object head every
 Neon request), pushes local changes 2 seconds after the last save (10 seconds
 at most after the first save of a run), performs a Neon backstop at
 start/resume/manual sync and at most hourly, and retries failures after
-30 seconds, 2 minutes, 10 minutes and 30 minutes, except that the first head
-poll that succeeds after a failure syncs immediately. Android pushes waiting
-edits when it is paused, before it stops. Only one sync
+30 seconds, 2 minutes, 10 minutes and 30 minutes, or after the server's
+`Retry-After` delay when present. Head polls, local-edit debounce, queued
+follow-up runs and lifecycle resume do not bypass an active retry deadline;
+**Sync now** explicitly clears it and tries immediately. Android pushes waiting
+edits when it is paused, before it stops. A changed library ID stops automatic
+sync and requires a checked, explicitly confirmed re-link. Only one sync
 runs at once; a request received during a run queues one follow-up. Android
 stops polling when paused and runs foreground-only; Linux runs while open or
 minimized and stops on quit. Active cloud sync suppresses LAN auto-sync; manual
@@ -747,9 +750,26 @@ LAN sync remains usable.
 Uploading first creates and re-reads a verified export, then asks the user to
 confirm. It initializes the library and uploads blobs, folders and notes before
 marking it ready; progress is persisted so interrupted uploads can resume.
-Joining performs a read-only dry run first: record digests, attachment hashes
+Resume verifies that the remote manifest is a subset of the local snapshot. If
+an interrupted upload belongs to a revoked or absent device, the client uses
+the existing `POST /v1/library/recover-upload` route with the exact library ID,
+sequence and previous uploader ID, then confirms ownership from a fresh library
+read before proceeding. It preserves the upload's records, blobs and sequence.
+Initial-upload row rejections are isolated and surfaced durably, so valid rows
+continue. Blob checks deduplicate hashes into groups of at most 100 and validate
+partial offsets before resuming. Joining performs a read-only dry run first:
+record digests, attachment hashes
 and folder references must match, except an empty device can join by pulling.
 Mismatch reports counts and does not link or mutate the local library.
+
+Re-link is offered when the saved library ID differs from the account's current
+library. A read-only inspection checks exact rows, saved cloud bases for pending
+edits, folder references and attachment availability; it reports counts only.
+The explicit confirmation repeats the inspection, then a transaction updates
+the library ID and pull cursor, records bases for exact rows, and retains or
+rewinds the push cursor to replay verified pending edits. Unresolved rows,
+unavailable attachments, or state changes during the check block the operation
+without changing the local library.
 
 Cloud rows are limited to 180 KiB and attachments to 20 MiB. Pushes contain at
 most 50 rows/256 KiB; change pages default to 50 rows/256 KiB and cap at 100

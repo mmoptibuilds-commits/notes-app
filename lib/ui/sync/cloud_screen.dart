@@ -23,6 +23,7 @@ class _CloudScreenState extends State<CloudScreen> {
   String? _message;
   VerifiedBackup? _backup;
   JoinReport? _report;
+  CloudRelinkReport? _relinkReport;
   Future<CloudLibraryInfo?>? _library;
   Future<Map<String, Object?>>? _devices;
 
@@ -86,10 +87,10 @@ class _CloudScreenState extends State<CloudScreen> {
           'This server is private. Sign in with your own Google account.',
         CloudErrorKind.network =>
           'You appear to be offline. Check your connection and try again.',
-        _ =>
-          'Cloud sync could not finish. Check your connection and try again.',
+        _ => error.message,
       };
     }
+    if (error is StateError) return error.message;
     return 'Cloud sync could not finish. Try again.';
   }
 
@@ -127,6 +128,7 @@ class _CloudScreenState extends State<CloudScreen> {
         status.phase == CloudPhase.signedOut) {
       return _signedOut(context, cloud);
     }
+    if (cloud.needsRelink) return _relink(context, cloud);
     if (status.phase == CloudPhase.uploading) return _uploading(context, cloud);
     if (status.phase == CloudPhase.ready || status.phase == CloudPhase.paused) {
       return _ready(context, cloud);
@@ -352,6 +354,65 @@ class _CloudScreenState extends State<CloudScreen> {
               padding: EdgeInsets.only(top: 10),
               child: Text(
                 'Both copies are untouched. Sync over LAN first, then check again.',
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _relink(BuildContext context, CloudService cloud) {
+    final report = _relinkReport;
+    return _Card(
+      children: [
+        Text('Cloud library changed', style: _titleStyle(context)),
+        const SizedBox(height: 8),
+        const Text(
+          'The cloud library changed. Check it against this device before re-linking. Local notes, drafts and import recovery stay here.',
+        ),
+        const SizedBox(height: 12),
+        _button(
+          _working && report == null ? 'Checking…' : 'Check before re-linking',
+          _working
+              ? null
+              : () => _act(() async {
+                  _relinkReport = await cloud.inspectForRelink();
+                }, success: 'Re-link check complete.'),
+          icon: Icons.fact_check_outlined,
+        ),
+        if (report != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            'Matching rows: ${report.matchingRows}\nPending edits: ${report.pendingEdits}\nOnly on this device: ${report.localOnlyRows}\nUnresolved rows: ${report.unresolvedRows}\nUnavailable attachments: ${report.unavailableAttachments}',
+            semanticsLabel: 'Re-link check counts',
+          ),
+          if (report.compatible) ...[
+            const SizedBox(height: 12),
+            _button(
+              'Re-link this device',
+              _working
+                  ? null
+                  : () async {
+                      final ok = await confirmDialog(
+                        context,
+                        title: 'Re-link this device?',
+                        message: 'Notes will recheck the cloud library before linking. Pending local edits will sync against their saved cloud versions.',
+                        confirmLabel: 'Re-link',
+                      );
+                      if (ok) {
+                        await _act(
+                          () => cloud.relink(report),
+                          success: 'This device re-linked.',
+                        );
+                        if (mounted) setState(() => _relinkReport = null);
+                      }
+                    },
+            ),
+          ] else
+            const Padding(
+              padding: EdgeInsets.only(top: 10),
+              child: Text(
+                'The libraries do not match safely. This device was not linked and its local data is unchanged.',
               ),
             ),
         ],

@@ -164,6 +164,38 @@ void main() {
     expect(find.text('Sign out of this device'), findsOneWidget);
   });
 
+  testWidgets(
+    'a mismatched library requires a check and confirmation to re-link',
+    (tester) async {
+      final services = servicesWithCloud(phase: CloudPhase.ready);
+      addTearDown(services.close);
+      final cloud = services.cloud! as FakeCloudService
+        ..testNeedsRelink = true
+        ..testStatus = const CloudStatus(
+          phase: CloudPhase.ready,
+          needsAttention: true,
+        );
+      await pump(tester, services);
+
+      expect(find.text('Cloud library changed'), findsOneWidget);
+      expect(find.text('Sync now'), findsNothing);
+      await tester.tap(find.text('Check before re-linking'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.textContaining('Pending edits: 1'), findsOneWidget);
+      await tester.tap(find.text('Re-link this device').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Re-link'), findsOneWidget);
+      await tester.tap(find.text('Re-link').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(cloud.relinks, 1);
+      expect(find.text('Sync now'), findsOneWidget);
+    },
+  );
+
   testWidgets('renders themes at large text scale without overflow', (
     tester,
   ) async {

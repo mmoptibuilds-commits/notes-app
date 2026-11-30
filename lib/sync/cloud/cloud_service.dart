@@ -102,6 +102,49 @@ class JoinReport {
       folderReferenceErrors == 0;
 }
 
+class CloudRelinkReport {
+  const CloudRelinkReport({
+    required this.previousLibraryId,
+    required this.libraryId,
+    required this.seq,
+    required this.libraryReady,
+    required this.matchingRows,
+    required this.pendingEdits,
+    required this.localOnlyRows,
+    required this.unresolvedRows,
+    required this.unavailableAttachments,
+  });
+  final String previousLibraryId, libraryId;
+  final int seq;
+  final bool libraryReady;
+  final int matchingRows,
+      pendingEdits,
+      localOnlyRows,
+      unresolvedRows,
+      unavailableAttachments;
+  bool get compatible =>
+      libraryReady && unresolvedRows == 0 && unavailableAttachments == 0;
+}
+
+typedef _CloudRelinkLocal = ({int seq, Object record, String digest});
+
+class _CloudRelinkInspection {
+  const _CloudRelinkInspection({
+    required this.report,
+    required this.library,
+    required this.local,
+    required this.remote,
+    required this.exactRows,
+    required this.pendingSeqs,
+  });
+  final CloudRelinkReport report;
+  final CloudLibraryInfo library;
+  final Map<String, _CloudRelinkLocal> local;
+  final Map<String, CloudManifestItem> remote;
+  final Set<String> exactRows;
+  final Set<int> pendingSeqs;
+}
+
 /// Cloud sync surface for the UI: [status], [signIn], [signOut], [setEnabled],
 /// [libraryInfo], [createVerifiedBackup], [uploadLibrary], [inspectForJoin],
 /// [join], [syncNow], [devices], [revokeDevice], and [localSummary]. Status
@@ -158,6 +201,7 @@ class CloudService extends ChangeNotifier {
   final CloudPeriodicTimerFactory periodicTimerFactory;
   final bool Function() platformIsAndroid;
   Timer? _poll, _debounce, _retry;
+  DateTime? _retryAt;
   Duration? _pollEvery;
   // True while the window is visible (focused or not); minimised or
   // backgrounded apps poll less often.
@@ -168,13 +212,15 @@ class CloudService extends ChangeNotifier {
   int _failures = 0;
   DateTime? _lastNeonBackstop;
   bool _running = false, _syncing = false, _enabled = false, _uploading = false;
-  bool _syncAgain = false;
+  bool _syncAgain = false, _manualSyncAgain = false;
   Completer<void>? _syncCompleter;
   bool _signedIn = false;
   DateTime? _lastSync;
   String? _lastError;
   CloudSyncProgress _joinProgress = const CloudSyncProgress();
   bool _needsAttention = false;
+  bool _libraryMismatch = false;
+  bool get needsRelink => _libraryMismatch;
   bool get active =>
       !unavailable &&
       _signedIn &&
@@ -327,6 +373,131 @@ class CloudService extends ChangeNotifier {
 
   Future<CloudLibraryInfo> libraryInfo() => api.library();
 
+  static const _blobCheckBatchSize = 100;
+
+  Future<({Set<String> missing, Map<String, int> partial})>
+  _checkBlobsInBatches(
+    Iterable<String> hashes, {
+    Map<String, int> expectedSizes = const {},
+  }) async {
+    final unique = hashes.toSet().toList();
+    final requested = unique.toSet();
+    final missing = <String>{};
+    final partial = <String, int>{};
+    for (var start = 0; start < unique.length; start += _blobCheckBatchSize) {
+      final batch = unique.skip(start).take(_blobCheckBatchSize).toList();
+      final batchSet = batch.toSet();
+      late final ({Set<String> missing, Map<String, int> partial}) result;
+      try {
+        result = await api.checkBlobs(batch);
+      } on TypeError {
+        throw const CloudApiException(
+          CloudErrorKind.malformed,
+          'Cloud returned invalid attachment check results.',
+        );
+      }
+      if (!batchSet.containsAll(result.missing) ||
+          !batchSet.containsAll(result.partial.keys) ||
+          result.missing.any(result.partial.containsKey)) {
+        throw const CloudApiException(
+          CloudErrorKind.malformed,
+          'Cloud returned invalid attachment check results.',
+        );
+      }
+      for (final entry in result.partial.entries) {
+        final size = expectedSizes[entry.key];
+        if (entry.value < 0 ||
+            (size == null
+                ? entry.value >= 20 * 1024 * 1024
+                : entry.value >= size)) {
+          throw const CloudApiException(
+            CloudErrorKind.malformed,
+            'Cloud returned an invalid attachment upload offset.',
+          );
+        }
+      }
+      missing.addAll(result.missing);
+      partial.addAll(result.partial);
+    }
+    if (!requested.containsAll(missing) ||
+        !requested.containsAll(partial.keys)) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Cloud returned invalid attachment check results.',
+      );
+    }
+    return (missing: missing, partial: partial);
+  }
+
+  Future<Map<String, CloudManifestItem>> _readManifest() async {
+    final remote = <String, CloudManifestItem>{};
+    String? after;
+    var pages = 0;
+    while (true) {
+      final page = await api.manifest(after: after);
+      if (++pages > 10000 ||
+          page.items.length > 500 ||
+          remote.length + page.items.length > 100000 ||
+          (page.more && (page.next.isEmpty || page.next == after)) ||
+          (page.items.isNotEmpty &&
+              page.next != '${page.items.last.kind}:${page.items.last.id}')) {
+        throw const CloudApiException(
+          CloudErrorKind.malformed,
+          'Cloud manifest is too large.',
+        );
+      }
+      var previous = after ?? '';
+      for (final item in page.items) {
+        final key = '${item.kind}:${item.id}';
+        if ((item.kind != 'note' && item.kind != 'folder') ||
+            !isCloudV1Id(item.id) ||
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(item.digest) ||
+            item.rev < 1 ||
+            item.rev > 2147483647 ||
+            key.compareTo(previous) <= 0 ||
+            remote.containsKey(key)) {
+          throw const CloudApiException(
+            CloudErrorKind.malformed,
+            'Cloud manifest is invalid.',
+          );
+        }
+        remote[key] = item;
+        previous = key;
+      }
+      if (!page.more) return remote;
+      after = page.next;
+    }
+  }
+
+  Future<void> _verifyExistingUpload(
+    CloudLibraryInfo library,
+    List<({int seq, String kind, Object record})> records,
+  ) async {
+    final local = {
+      for (final record in records)
+        '${record.kind}:${cloudRecordJson(record.record)['id']}': recordDigest(
+          record.record,
+        ),
+    };
+    final remote = await _readManifest();
+    if (remote.entries.any((entry) => local[entry.key] != entry.value.digest)) {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
+        'The cloud upload does not match this verified backup. Resolve the differences before resuming.',
+      );
+    }
+    final current = await api.library();
+    if (current.libraryId != library.libraryId ||
+        current.state != library.state ||
+        current.seq != library.seq ||
+        current.uploaderDeviceId != library.uploaderDeviceId) {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
+        'The cloud upload changed during verification. Check it again before resuming.',
+      );
+    }
+  }
+
   Future<VerifiedBackup> createVerifiedBackup() async {
     final json = repo.db.transaction(() => exportAll(repo));
     final parsed = parseExport(json);
@@ -419,6 +590,19 @@ class CloudService extends ChangeNotifier {
     if (!File(backup.path).existsSync()) {
       throw StateError('A verified backup is required.');
     }
+    final retryAt = _retryAt;
+    if (retryAt != null && clock().isBefore(retryAt)) {
+      throw CloudApiException(
+        CloudErrorKind.rateLimited,
+        'Cloud asked Notes to wait before trying again.',
+        retryAfter: retryAt.difference(clock()),
+      );
+    }
+    if (retryAt != null) {
+      _retryAt = null;
+      _retry?.cancel();
+      _retry = null;
+    }
     final snapshot = repo.db.transaction(
       () => (
         seq: repo.db.currentSeq,
@@ -470,6 +654,7 @@ class CloudService extends ChangeNotifier {
     }
     final resumingUpload = repo.db.getMeta('cloud.phase') == 'uploading';
     _uploading = true;
+    engine.resume();
     repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'uploading'));
     if (!resumingUpload) {
       repo.db.transaction(() => repo.db.setMeta('cloud.upload_progress', '0'));
@@ -477,7 +662,6 @@ class CloudService extends ChangeNotifier {
     }
     notifyListeners();
     try {
-      String id;
       final session = await sessions.read();
       if (session == null) {
         throw const CloudApiException(
@@ -485,45 +669,122 @@ class CloudService extends ChangeNotifier {
           'You are signed out of cloud sync.',
         );
       }
-      final linked = repo.db.getMeta('cloud.library_id');
-      if (linked != null) {
-        final existing = await api.library();
-        if (existing.uploaderDeviceId != session.deviceId) {
-          throw StateError('This device cannot resume the library upload.');
+      final linkedLibraryId = repo.db.getMeta('cloud.library_id');
+      CloudLibraryInfo? existing;
+      if (linkedLibraryId != null) {
+        try {
+          existing = await api.library();
+        } on CloudApiException catch (e) {
+          if (e.kind != CloudErrorKind.notFound) rethrow;
         }
-        id = existing.libraryId;
-        if (existing.state == 'ready') {
-          _lastSync = clock();
-          _lastError = null;
-          repo.db.transaction(() {
-            repo.db.setMeta('cloud.phase', 'ready');
-            repo.db.setMeta(
-              'cloud.last_sync_at',
-              '${_lastSync!.millisecondsSinceEpoch}',
+      }
+      if (existing == null) {
+        try {
+          final init = await api.initLibrary();
+          if (init['deviceId'] != session.deviceId) {
+            throw const CloudApiException(
+              CloudErrorKind.unauthorized,
+              'Cloud did not recognize this signed-in device.',
             );
-          });
-          _enabled = true;
-          repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
-          await start();
-          return;
+          }
+          if (init['libraryId'] is! String) {
+            throw const CloudApiException(
+              CloudErrorKind.malformed,
+              'Cloud returned an invalid upload response.',
+            );
+          }
+          existing = CloudLibraryInfo(
+            libraryId: init['libraryId'] as String,
+            state: 'uploading',
+            seq: 0,
+            notes: 0,
+            folders: 0,
+            blobs: 0,
+            uploaderDeviceId: session.deviceId,
+          );
+        } on CloudApiException catch (e) {
+          if (e.kind != CloudErrorKind.conflict &&
+              e.kind != CloudErrorKind.libraryMismatch) {
+            rethrow;
+          }
+          existing = await api.library();
         }
-        if (existing.state != 'uploading') {
-          throw StateError('The cloud library is not ready for upload.');
-        }
-      } else {
-        final init = await api.initLibrary();
-        if (init['deviceId'] != session.deviceId) {
+      }
+      var uploadLibrary = existing;
+      if (uploadLibrary.state == 'ready') {
+        if (linkedLibraryId == null ||
+            uploadLibrary.libraryId != linkedLibraryId) {
           throw const CloudApiException(
-            CloudErrorKind.unauthorized,
-            'Cloud did not recognize this signed-in device.',
+            CloudErrorKind.libraryMismatch,
+            'A ready cloud library must be checked before linking or uploading.',
           );
         }
-        id = init['libraryId'] as String;
+        if (uploadLibrary.uploaderDeviceId != session.deviceId) {
+          throw const CloudApiException(
+            CloudErrorKind.libraryMismatch,
+            'A ready cloud library cannot transfer upload ownership.',
+          );
+        }
+        repo.db.transaction(() {
+          repo.db.setMeta('cloud.library_id', uploadLibrary.libraryId);
+          repo.db.setMeta('cloud.phase', 'ready');
+          repo.db.setMeta('cloud.enabled', 'on');
+        });
+        _lastSync = clock();
+        _lastError = null;
+        _needsAttention = false;
+        _enabled = true;
+        await start();
+        return;
+      } else if (uploadLibrary.state != 'uploading') {
+        throw const CloudApiException(
+          CloudErrorKind.libraryMismatch,
+          'The cloud library is not available for upload recovery.',
+        );
+      } else {
+        await _verifyExistingUpload(uploadLibrary, snapshot.records);
+        if (uploadLibrary.uploaderDeviceId != session.deviceId) {
+          final previousUploader = uploadLibrary.uploaderDeviceId;
+          if (previousUploader == null) {
+            throw const CloudApiException(
+              CloudErrorKind.libraryMismatch,
+              'The interrupted upload has no recoverable owner.',
+            );
+          }
+          final recovered = await api.recoverUpload(
+            uploadLibrary.libraryId,
+            uploadLibrary.seq,
+            previousUploader,
+          );
+          if (recovered['libraryId'] != uploadLibrary.libraryId ||
+              recovered['deviceId'] != session.deviceId) {
+            throw const CloudApiException(
+              CloudErrorKind.malformed,
+              'Cloud returned an invalid upload recovery response.',
+            );
+          }
+          final refreshed = await api.library();
+          if (refreshed.libraryId != uploadLibrary.libraryId ||
+              refreshed.state != 'uploading' ||
+              refreshed.seq != uploadLibrary.seq ||
+              refreshed.uploaderDeviceId != session.deviceId) {
+            throw const CloudApiException(
+              CloudErrorKind.libraryMismatch,
+              'The cloud upload changed during recovery.',
+            );
+          }
+          uploadLibrary = refreshed;
+        }
       }
+      final id = uploadLibrary.libraryId;
       repo.db.transaction(() => repo.db.setMeta('cloud.library_id', id));
-      final uploadAttachments = currentSnapshot.attachments
-          .where((a) => a.size <= 20 * 1024 * 1024)
-          .toList();
+      final uniqueAttachments = <String, ExportAttachment>{};
+      for (final attachment in currentSnapshot.attachments) {
+        if (attachment.size <= 20 * 1024 * 1024) {
+          uniqueAttachments.putIfAbsent(attachment.hash, () => attachment);
+        }
+      }
+      final uploadAttachments = uniqueAttachments.values.toList();
       engine.oversizedAttachments
         ..clear()
         ..addAll(
@@ -532,7 +793,10 @@ class CloudService extends ChangeNotifier {
               .map((a) => a.hash),
         );
       final hashes = uploadAttachments.map((a) => a.hash).toList();
-      final blobState = await api.checkBlobs(hashes);
+      final blobState = await _checkBlobsInBatches(
+        hashes,
+        expectedSizes: {for (final a in uploadAttachments) a.hash: a.size},
+      );
       for (final attachment in uploadAttachments) {
         if (!blobState.missing.contains(attachment.hash) &&
             !blobState.partial.containsKey(attachment.hash)) {
@@ -551,10 +815,10 @@ class CloudService extends ChangeNotifier {
             attachment.mime,
             bytes,
           );
-          if (next <= offset && next < attachment.size) {
+          if (next <= offset || next > attachment.size) {
             throw const CloudApiException(
-              CloudErrorKind.network,
-              'Attachment upload did not advance.',
+              CloudErrorKind.malformed,
+              'Cloud returned an invalid attachment upload offset.',
             );
           }
           offset = next;
@@ -580,10 +844,13 @@ class CloudService extends ChangeNotifier {
           eligible.add((seq: row.seq, item: item));
         }
         for (final batch in cloudPushBatches(id, batchId, eligible)) {
-          final push = [for (final row in batch.rows) row.item];
-          final results = await api.push(id, batch.id, push);
-          engine.savePushResults(push, results);
-          done += results.length;
+          final completed = await engine.sendUploadBatch(id, batch, batchId);
+          done += completed.length;
+          for (final row in batch.rows) {
+            if (!completed.contains(row.seq) && row.seq <= uploadCursor) {
+              uploadCursor = row.seq - 1;
+            }
+          }
           engine.progress = CloudSyncProgress(uploaded: done, total: total);
           repo.db.transaction(
             () => repo.db.setMeta('cloud.upload_progress', '$done'),
@@ -609,7 +876,14 @@ class CloudService extends ChangeNotifier {
       repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
       await start();
     } catch (e) {
+      if (e is CloudApiException && e.retryAfter != null) {
+        _retryAt = clock().add(e.retryAfter!);
+      }
       _lastError = e is CloudBackupException
+          ? e.message
+          : e is CloudApiException
+          ? e.message
+          : e is StateError
           ? e.message
           : 'Upload could not finish.';
       _needsAttention = true;
@@ -623,50 +897,18 @@ class CloudService extends ChangeNotifier {
   Future<JoinReport> inspectForJoin() async {
     final library = await api.library();
     final totalRecords = library.notes + library.folders;
-    final remote = <String, String>{};
-    String? after;
-    var manifestPages = 0;
-    while (true) {
-      final page = await api.manifest(after: after);
-      if (++manifestPages > 10000 ||
-          page.items.length > 500 ||
-          remote.length + page.items.length > 100000 ||
-          (page.more && (page.next.isEmpty || page.next == after)) ||
-          (page.items.isNotEmpty &&
-              page.next != '${page.items.last.kind}:${page.items.last.id}')) {
-        throw const CloudApiException(
-          CloudErrorKind.malformed,
-          'Cloud manifest is too large.',
-        );
-      }
-      var previous = after ?? '';
-      for (final x in page.items) {
-        final key = '${x.kind}:${x.id}';
-        if ((x.kind != 'note' && x.kind != 'folder') ||
-            !isCloudV1Id(x.id) ||
-            !RegExp(r'^[0-9a-f]{64}$').hasMatch(x.digest) ||
-            key.compareTo(previous) <= 0) {
-          throw const CloudApiException(
-            CloudErrorKind.malformed,
-            'Cloud manifest is invalid.',
-          );
-        }
-        remote[key] = x.digest;
-        previous = key;
-      }
-      _joinProgress = CloudSyncProgress(
-        uploaded: remote.length,
-        total: totalRecords,
-      );
-      repo.db.transaction(
-        () => repo.db.setMeta('cloud.join_progress', '${remote.length}'),
-      );
-      notifyListeners();
-      if (!page.more) {
-        break;
-      }
-      after = page.next;
-    }
+    final remoteItems = await _readManifest();
+    final remote = {
+      for (final entry in remoteItems.entries) entry.key: entry.value.digest,
+    };
+    _joinProgress = CloudSyncProgress(
+      uploaded: remote.length,
+      total: totalRecords,
+    );
+    repo.db.transaction(
+      () => repo.db.setMeta('cloud.join_progress', '${remote.length}'),
+    );
+    notifyListeners();
     final local = <String, String>{};
     var localCursor = -1;
     while (true) {
@@ -701,16 +943,24 @@ class CloudService extends ChangeNotifier {
               '''SELECT count(*) AS n FROM notes n LEFT JOIN folders f ON f.id=n.folder_id WHERE n.folder_id IS NOT NULL AND f.id IS NULL''',
             ).first['n']
             as int;
-    final missing = await api.checkBlobs([
-      for (final r in repo.db.select('SELECT hash FROM note_attachments'))
-        r['hash'] as String,
-    ]);
+    final attachmentRows = repo.db.select('''
+      SELECT na.hash, max(a.size) AS size
+      FROM note_attachments na
+      LEFT JOIN attachments a ON a.hash=na.hash
+      GROUP BY na.hash
+    ''');
+    final hashes = [for (final row in attachmentRows) row['hash'] as String];
+    final sizes = {
+      for (final row in attachmentRows)
+        if (row['size'] case final int size) row['hash'] as String: size,
+    };
+    final blobState = await _checkBlobsInBatches(hashes, expectedSizes: sizes);
     return JoinReport(
       identical: same,
       onlyHere: here,
       onlyThere: there,
       differing: different,
-      missingAttachments: missing.missing.length,
+      missingAttachments: blobState.missing.length + blobState.partial.length,
       folderReferenceErrors: badFolders,
     );
   }
@@ -737,11 +987,226 @@ class CloudService extends ChangeNotifier {
     repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'signedIn'));
     _enabled = true;
     repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
+    _libraryMismatch = false;
+    await start();
+  }
+
+  Future<CloudRelinkReport> inspectForRelink() async =>
+      (await _inspectRelink()).report;
+
+  Future<_CloudRelinkInspection> _inspectRelink() async {
+    final previousLibraryId = repo.db.getMeta('cloud.library_id');
+    if (previousLibraryId == null) {
+      throw StateError('This device has no cloud library to re-link.');
+    }
+    final library = await api.library();
+    if (library.libraryId == previousLibraryId) {
+      throw StateError('The linked cloud library has not changed.');
+    }
+    final remote = await _readManifest();
+    final confirmed = await api.library();
+    if (confirmed.libraryId != library.libraryId ||
+        confirmed.state != library.state ||
+        confirmed.seq != library.seq ||
+        confirmed.uploaderDeviceId != library.uploaderDeviceId) {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
+        'The cloud library changed during the check. Check again before re-linking.',
+      );
+    }
+    final head = await api.head();
+    if (head['libraryId'] != library.libraryId) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMismatch,
+        'The cloud library changed during the check. Check again before re-linking.',
+      );
+    }
+
+    final snapshotSeq = repo.db.currentSeq;
+    final local = <String, _CloudRelinkLocal>{};
+    var cursor = -1;
+    while (true) {
+      final page = repo.cloudRecordsSince(cursor, limit: 300);
+      if (page.isEmpty) break;
+      for (final row in page) {
+        final json = cloudRecordJson(row.record);
+        final key = '${row.kind}:${json['id']}';
+        local[key] = (
+          seq: row.seq,
+          record: row.record,
+          digest: recordDigest(row.record),
+        );
+      }
+      cursor = page.last.seq;
+      if (page.length < 300) break;
+    }
+    final savedBases = {
+      for (final row in repo.db.select(
+        'SELECT kind,id,rev,digest FROM cloud_notes',
+      ))
+        '${row['kind']}:${row['id']}': (
+          rev: row['rev'] as int,
+          digest: row['digest'] as String,
+        ),
+    };
+    final exactRows = <String>{};
+    final pendingSeqs = <int>{};
+    var matching = 0, pending = 0, localOnly = 0, unresolved = 0;
+    for (final entry in local.entries) {
+      final cloud = remote[entry.key];
+      final base = savedBases[entry.key];
+      if (cloud == null) {
+        if (base == null) {
+          localOnly++;
+          pendingSeqs.add(entry.value.seq);
+        } else {
+          unresolved++;
+        }
+      } else if (entry.value.digest == cloud.digest) {
+        matching++;
+        exactRows.add(entry.key);
+      } else if (base != null &&
+          base.rev == cloud.rev &&
+          base.digest == cloud.digest) {
+        pending++;
+        pendingSeqs.add(entry.value.seq);
+      } else {
+        unresolved++;
+      }
+    }
+    for (final key in remote.keys) {
+      if (!local.containsKey(key)) unresolved++;
+    }
+    final badFolders =
+        repo.db.select('''
+                  SELECT count(*) AS n FROM notes n
+                  LEFT JOIN folders f ON f.id=n.folder_id
+                  WHERE n.folder_id IS NOT NULL AND f.id IS NULL
+                ''').single['n']
+            as int;
+    unresolved += badFolders;
+
+    final attachmentRows = repo.db.select('''
+      SELECT na.hash, max(a.size) AS size
+      FROM note_attachments na
+      LEFT JOIN attachments a ON a.hash=na.hash
+      GROUP BY na.hash
+    ''');
+    final hashes = [for (final row in attachmentRows) row['hash'] as String];
+    final sizes = {
+      for (final row in attachmentRows)
+        if (row['size'] case final int size) row['hash'] as String: size,
+    };
+    final blobState = await _checkBlobsInBatches(hashes, expectedSizes: sizes);
+    final unavailableAttachments = {
+      ...blobState.missing,
+      ...blobState.partial.keys,
+    }.where((hash) => repo.attachmentBytes(hash) == null).length;
+    final finalLibrary = await api.library();
+    if (finalLibrary.libraryId != library.libraryId ||
+        finalLibrary.state != library.state ||
+        finalLibrary.seq != library.seq ||
+        finalLibrary.uploaderDeviceId != library.uploaderDeviceId) {
+      throw const CloudApiException(
+        CloudErrorKind.conflict,
+        'The cloud library changed during the check. Check again before re-linking.',
+      );
+    }
+    if (repo.db.currentSeq != snapshotSeq) {
+      throw StateError(
+        'Local notes changed during the check. Check again before re-linking.',
+      );
+    }
+    final report = CloudRelinkReport(
+      previousLibraryId: previousLibraryId,
+      libraryId: library.libraryId,
+      seq: library.seq,
+      libraryReady: library.state == 'ready',
+      matchingRows: matching,
+      pendingEdits: pending,
+      localOnlyRows: localOnly,
+      unresolvedRows: unresolved,
+      unavailableAttachments: unavailableAttachments,
+    );
+    return _CloudRelinkInspection(
+      report: report,
+      library: library,
+      local: local,
+      remote: remote,
+      exactRows: exactRows,
+      pendingSeqs: pendingSeqs,
+    );
+  }
+
+  Future<void> relink(CloudRelinkReport report) async {
+    if (!report.compatible) {
+      throw StateError('The cloud library cannot be safely re-linked.');
+    }
+    final inspection = await _inspectRelink();
+    if (!inspection.report.compatible ||
+        report.previousLibraryId != inspection.report.previousLibraryId ||
+        report.libraryId != inspection.report.libraryId ||
+        report.seq != inspection.report.seq) {
+      throw StateError(
+        'The cloud library changed after this check. Check again before re-linking.',
+      );
+    }
+    if (repo.db.getMeta('cloud.library_id') !=
+        inspection.report.previousLibraryId) {
+      throw StateError(
+        'The linked library changed after this check. Check again before re-linking.',
+      );
+    }
+    final pushSeq = int.tryParse(repo.db.getMeta('cloud.push_seq') ?? '') ?? 0;
+    final earliestPending = inspection.pendingSeqs.isEmpty
+        ? null
+        : inspection.pendingSeqs.reduce((a, b) => a < b ? a : b);
+    final nextPushSeq = earliestPending != null && earliestPending <= pushSeq
+        ? earliestPending - 1
+        : pushSeq;
+    repo.db.transaction(() {
+      for (final key in inspection.exactRows) {
+        final local = inspection.local[key]!;
+        final remote = inspection.remote[key]!;
+        final row = cloudRecordJson(local.record);
+        final kind = key.substring(0, key.indexOf(':'));
+        final isNote = kind == 'note';
+        repo.db.execute(
+          '''INSERT INTO cloud_notes(kind,id,rev,digest,base_title,base_body,base_vv,base_hlc)
+             VALUES(?,?,?,?,?,?,?,?)
+             ON CONFLICT(kind,id) DO UPDATE SET rev=excluded.rev,digest=excluded.digest,
+               base_title=excluded.base_title,base_body=excluded.base_body,
+               base_vv=excluded.base_vv,base_hlc=excluded.base_hlc''',
+          [
+            kind,
+            row['id'],
+            remote.rev,
+            remote.digest,
+            row[isNote ? 'title' : 'name'],
+            isNote ? row['body'] : null,
+            isNote ? jsonEncode(row['contentVv']) : null,
+            isNote ? row['contentHlc'] : null,
+          ],
+        );
+      }
+      repo.db.setMeta('cloud.library_id', inspection.library.libraryId);
+      repo.db.setMeta('cloud.pull_seq', '${inspection.library.seq}');
+      repo.db.setMeta('cloud.push_seq', '$nextPushSeq');
+      repo.db.setMeta('cloud.phase', 'signedIn');
+    });
+    _libraryMismatch = false;
+    _needsAttention = false;
+    _lastError = null;
+    _retryAt = null;
+    _retry?.cancel();
+    _retry = null;
+    engine.resume();
     await start();
   }
 
   Future<void> syncNow() async {
     _retry?.cancel();
+    _retryAt = null;
     _failures = 0;
     await _runSync(manual: true);
   }
@@ -762,6 +1227,11 @@ class CloudService extends ChangeNotifier {
   /// while a sync runs is pushed by the follow-up run). Callers wait for the
   /// run that covers their request.
   Future<void> _runSync({bool manual = false}) async {
+    final deadline = _retryAt;
+    if (!manual && deadline != null) {
+      if (clock().isBefore(deadline)) return;
+      _retryAt = null;
+    }
     if (unavailable ||
         !_enabled ||
         (!_running && !manual) ||
@@ -771,14 +1241,24 @@ class CloudService extends ChangeNotifier {
     final active = _syncCompleter;
     if (active != null) {
       _syncAgain = true;
+      _manualSyncAgain = _manualSyncAgain || manual;
       return active.future;
     }
     final done = _syncCompleter = Completer<void>();
     try {
+      var nextManual = manual;
       do {
         _syncAgain = false;
+        _manualSyncAgain = false;
         await _runSyncOnce();
-      } while (_syncAgain && (_running || manual) && _enabled);
+        nextManual = _manualSyncAgain;
+        final activeDeadline = _retryAt;
+        if (!nextManual &&
+            activeDeadline != null &&
+            clock().isBefore(activeDeadline)) {
+          _syncAgain = false;
+        }
+      } while (_syncAgain && (_running || nextManual) && _enabled);
     } finally {
       _syncCompleter = null;
       done.complete();
@@ -801,6 +1281,9 @@ class CloudService extends ChangeNotifier {
       _signedIn = true;
       await engine.sync();
       _failures = 0;
+      _retryAt = null;
+      _retry?.cancel();
+      _retry = null;
       _lastSync = clock();
       _lastNeonBackstop = _lastSync;
       repo.db.transaction(() {
@@ -837,6 +1320,7 @@ class CloudService extends ChangeNotifier {
         await sessions.write(null);
         _signedIn = false;
         _enabled = false;
+        _retryAt = null;
         await stop();
         repo.db.transaction(() {
           repo.db.setMeta('cloud.enabled', 'off');
@@ -845,9 +1329,11 @@ class CloudService extends ChangeNotifier {
         _lastError = 'You are signed out of cloud sync. Sign in again.';
         _needsAttention = true;
       } else if (e.kind == CloudErrorKind.libraryMismatch) {
+        _libraryMismatch = true;
         _lastError =
             'The linked cloud library has changed. Re-link before syncing.';
         _needsAttention = true;
+        _retryAt = null;
         await stop();
       } else {
         _lastError = e.message;
@@ -882,8 +1368,12 @@ class CloudService extends ChangeNotifier {
     _running = true;
     if (!wasRunning) repo.changes.addListener(_localChanged);
     await _runSync();
+    if (!_running) return;
     _lastNeonBackstop ??= clock();
     _ensurePoll();
+    if (_retryAt case final retryAt? when clock().isBefore(retryAt)) {
+      _scheduleRetryTimer();
+    }
   }
 
   void _ensurePoll() {
@@ -921,8 +1411,10 @@ class CloudService extends ChangeNotifier {
     try {
       final h = await api.head();
       if (h['libraryId'] != repo.db.getMeta('cloud.library_id')) {
+        _libraryMismatch = true;
         _lastError = 'The linked cloud library has changed.';
         _needsAttention = true;
+        _retryAt = null;
         await stop();
         notifyListeners();
         return;
@@ -931,11 +1423,9 @@ class CloudService extends ChangeNotifier {
               (int.tryParse(repo.db.getMeta('cloud.pull_seq') ?? '') ?? 0) ||
           _lastNeonBackstop == null ||
           clock().difference(_lastNeonBackstop!) >= const Duration(hours: 1) ||
-          // The head answered, so the network is back: do not wait out the
-          // retry backoff for edits that failed to push while it was down.
+          // A healthy head confirms connectivity, but the retry timer remains
+          // the gate for automatic network attempts.
           _failures > 0) {
-        _retry?.cancel();
-        _retry = null;
         await _runSync();
       }
     } on Object {
@@ -969,6 +1459,8 @@ class CloudService extends ChangeNotifier {
     _debounce = null;
     _retry?.cancel();
     _retry = null;
+    _syncAgain = false;
+    _manualSyncAgain = false;
     repo.changes.removeListener(_localChanged);
   }
 
@@ -982,12 +1474,30 @@ class CloudService extends ChangeNotifier {
     ];
     final wait = serverDelay ?? backoff[_failures.clamp(0, backoff.length - 1)];
     _failures++;
+    _retryAt = clock().add(wait);
+    _scheduleRetryTimer();
+  }
+
+  void _scheduleRetryTimer() {
+    if (!_running || _retryAt == null) return;
     _retry?.cancel();
-    _retry = timerFactory(wait, () => unawaited(_runSync()));
+    final remaining = _retryAt!.difference(clock());
+    _retry = timerFactory(remaining.isNegative ? Duration.zero : remaining, () {
+      _retry = null;
+      final retryAt = _retryAt;
+      if (retryAt != null && clock().isBefore(retryAt)) {
+        _scheduleRetryTimer();
+        return;
+      }
+      _retryAt = null;
+      unawaited(_runSync());
+    });
   }
 
   Future<void> _resumeUpload() async {
     try {
+      final retryAt = _retryAt;
+      if (retryAt != null && clock().isBefore(retryAt)) return;
       final session = await sessions.read();
       if (session == null) return;
       CloudLibraryInfo library;

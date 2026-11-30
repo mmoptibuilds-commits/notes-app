@@ -241,6 +241,11 @@ abstract interface class CloudApi {
   Future<Map<String, Object?>> head();
   Future<CloudLibraryInfo> library();
   Future<Map<String, Object?>> initLibrary();
+  Future<Map<String, Object?>> recoverUpload(
+    String libraryId,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  );
   Future<void> markReady(String libraryId);
   Future<CloudChanges> changes(
     String libraryId,
@@ -333,6 +338,30 @@ class HttpCloudApi implements CloudApi {
   @override
   Future<Map<String, Object?>> initLibrary() =>
       _json('POST', '/v1/library/init', body: {});
+  @override
+  Future<Map<String, Object?>> recoverUpload(
+    String libraryId,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
+    final json = await _json(
+      'POST',
+      '/v1/library/recover-upload',
+      body: {
+        'libraryId': libraryId,
+        'expectedSeq': expectedSeq,
+        'previousUploaderDeviceId': previousUploaderDeviceId,
+      },
+    );
+    if (json['libraryId'] != libraryId || json['deviceId'] is! String) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Cloud returned an invalid upload recovery response.',
+      );
+    }
+    return json;
+  }
+
   @override
   Future<void> markReady(String libraryId) async {
     await _json('POST', '/v1/library/ready', body: {'libraryId': libraryId});

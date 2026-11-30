@@ -706,16 +706,28 @@ the previous refresh token accepted for 60 seconds to recover a lost response.
 The app does not retain email or account subject. The server allows five active
 devices total.
 
-The client pulls ordered change pages and pushes bounded batches, uploading
-folders before notes. It persists pull and push cursors and per-record server
+The client pulls ordered change pages and pushes batches sized to the exact
+encoded UTF-8 `/v1/push` body (up to 50 rows and 256 KiB), uploading folders
+before notes. It persists pull and push cursors and per-record server
 revision/digest plus the common content base. Digests prevent echoing records
-received from the server. A push conflict (409) causes the client to apply the
-returned current rows and retry; a `missing` conflict entry clears stale local
-revision bookkeeping so the row can be reinserted. It retries for at most five
-rounds. Blob checks identify
-missing and partial uploads; chunks resume from the returned length. Blob data
-is SHA-256 checked before local storage. Malformed rows are kept in bounded
-quarantine and retried on later pulls. Each page and batch updates rows and
+received from the server. Non-v1 IDs, non-v1 `folderId`/`conflictOf`
+references, unrepresentable JSON values, and oversized rows stay unmodified in
+the local database with surfaced durable issue state in `local_meta`, keeping
+the push watermark behind unrecoverable edits while valid changes proceed.
+Explicit per-row Worker rejections split the batch to isolate only the failing
+row; network, rate-limit, authorization and clock-skew failures are never
+reclassified as row defects. A push conflict (409) causes the client to verify
+the library ID and apply the returned conflict group atomically inside a
+savepoint; a `missing` conflict entry clears stale local revision bookkeeping
+so the row can be reinserted, while an unreadable conflict row rolls back the
+group and is retained in cloud quarantine. Records that repeatedly conflict
+five times within a sync retain their conflict evidence and defer for that run
+so unrelated valid changes still advance. Attachment planning reads metadata
+first and loads bytes only for missing or partial uploads; chunks resume from
+the returned length, blob data is SHA-256 checked before local storage, and
+missing or corrupt references stay surfaced without blocking unrelated notes.
+Malformed pulled rows are kept in bounded cloud quarantine and retried on later
+pulls without touching LAN quarantine. Each page and batch updates rows and
 progress together in local transactions.
 
 Cloud `CloudService` phases are unavailable, off, signed out, signed in,

@@ -128,6 +128,138 @@ void main() {
     expect(b.engine(server).pullSeq, server.seq);
   });
 
+  test('incoming change feed quarantines non-v1 IDs and refs without blocking valid notes', () async {
+    final server = FakeCloudServer();
+    final seed = matrixDevice(server);
+    final receiver = matrixDevice(server);
+    addTearDown(seed.close);
+    addTearDown(receiver.close);
+    const v4 = 'a0000000-0000-4000-8000-000000000011';
+    const badFolderRef = 'a0000000-0000-4000-8000-000000000012';
+    const badConflictRef = 'a0000000-0000-4000-8000-000000000013';
+    const uppercase = 'A0000000-0000-4000-8000-000000000014';
+
+    final validFolder = seed.repo.createFolder('Valid folder');
+    seed.repo.createNote(
+      id: v4,
+      title: 'Unaffected incoming',
+      folderId: validFolder.id,
+    );
+    seed.repo.createNote(id: badFolderRef, title: 'Bad folder ref');
+    seed.repo.createNote(id: badConflictRef, title: 'Bad conflict ref');
+    seed.repo.createNote(id: '37', title: 'Numeric legacy id');
+    seed.repo.createNote(id: uppercase, title: 'Uppercase uuid');
+    seed.db.transaction(() {
+      seed.repo.writeFolderRecord(
+        FolderRecord.fromJson({
+          ...seed.repo.getFolderRecord(validFolder.id)!.toJson(),
+          'id': 'legacy-folder',
+        }),
+      );
+      seed.repo.writeRecord(
+        NoteRecord.fromJson({
+          ...seed.repo.getRecord(badFolderRef)!.toJson(),
+          'folderId': 'legacy-folder',
+        }),
+      );
+      seed.repo.writeRecord(
+        NoteRecord.fromJson({
+          ...seed.repo.getRecord(badConflictRef)!.toJson(),
+          'conflictOf': '37',
+        }),
+      );
+    });
+
+    void putOnServer(String kind, String id, Map<String, Object?> row) {
+      server.records['$kind:$id'] = CloudRecord(
+        kind: kind,
+        id: id,
+        rev: 1,
+        seq: ++server.seq,
+        digest: recordDigest(row),
+        row: row,
+      );
+    }
+
+    putOnServer(
+      'folder',
+      'legacy-folder',
+      seed.repo.getFolderRecord('legacy-folder')!.toJson(),
+    );
+    putOnServer('note', '37', seed.repo.getRecord('37')!.toJson());
+    putOnServer('note', uppercase, seed.repo.getRecord(uppercase)!.toJson());
+    putOnServer(
+      'note',
+      badFolderRef,
+      seed.repo.getRecord(badFolderRef)!.toJson(),
+    );
+    putOnServer(
+      'note',
+      badConflictRef,
+      seed.repo.getRecord(badConflictRef)!.toJson(),
+    );
+    putOnServer(
+      'folder',
+      validFolder.id,
+      seed.repo.getFolderRecord(validFolder.id)!.toJson(),
+    );
+    putOnServer('note', v4, seed.repo.getRecord(v4)!.toJson());
+
+    final engine = receiver.engine(server);
+    await engine.sync();
+
+    expect(engine.pullSeq, server.seq);
+    expect(engine.quarantinedRows, 5);
+    expect(receiver.repo.getFolderRecord('legacy-folder'), isNull);
+    expect(receiver.repo.getRecord('37'), isNull);
+    expect(receiver.repo.getRecord(uppercase), isNull);
+    expect(receiver.repo.getRecord(badFolderRef), isNull);
+    expect(receiver.repo.getRecord(badConflictRef), isNull);
+    expect(receiver.repo.getFolderRecord(validFolder.id)!.name, 'Valid folder');
+    expect(receiver.repo.getNote(v4)!.title, 'Unaffected incoming');
+    expect(receiver.repo.getNote(v4)!.folderId, validFolder.id);
+  });
+
+  test(
+    'unrepresentable JSON characters stay local without blocking valid notes',
+    () async {
+      final server = FakeCloudServer();
+      final device = matrixDevice(server);
+      addTearDown(device.close);
+      const badNul = 'a0000000-0000-4000-8000-000000000021';
+      const badSurrogate = 'a0000000-0000-4000-8000-000000000022';
+      const healthy = 'a0000000-0000-4000-8000-000000000023';
+      device.repo.createNote(id: badNul, title: 'nul\x00title');
+      device.repo.createNote(id: healthy, title: 'Valid 雪 😀');
+
+      final engine = device.engine(server);
+      await engine.sync();
+
+      expect(server.records.keys, ['note:$healthy']);
+      expect(engine.quarantinedRows, 1);
+      expect(engine.pushSeq, 0);
+      expect(device.repo.getNote(badNul)!.title, 'nul\x00title');
+      expect(
+        engine.deferIncompatiblePush(
+          CloudPushItem('note', badSurrogate, 0, 'c' * 64, {
+            'id': badSurrogate,
+            'title': 'half\uD800pair',
+          }),
+        ),
+        isTrue,
+      );
+      expect(
+        engine.deferIncompatiblePush(
+          CloudPushItem('note', badSurrogate, 0, 'd' * 64, {
+            'id': badSurrogate,
+            'title': 'Valid 雪 😀',
+          }),
+        ),
+        isFalse,
+      );
+    },
+  );
+
   test('HTTP timeout is bounded and a later healthy response works', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     var requests = 0;

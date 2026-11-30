@@ -254,6 +254,115 @@ void main() {
   );
 
   test(
+    'clock skew on push conflict stops without quarantining the row',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      const id = '00000000-0000-4000-8000-000000000004';
+      repo.createNote(id: id, title: 'base');
+      final engine = CloudSyncEngine(repo, server);
+      await engine.sync();
+
+      final current = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'local edit',
+        body: current.body,
+        base: current.contentVv,
+      );
+      final future =
+          DateTime.now().millisecondsSinceEpoch +
+          const Duration(days: 3).inMilliseconds;
+      final skewedRow = {
+        ...server.records['note:$id']!.row,
+        'title': 'skewed remote',
+        'contentHlc':
+            '${future.toRadixString(16).padLeft(12, '0')}0000-hostile',
+      };
+      server.beforeNextPush = () async {
+        server.records['note:$id'] = CloudRecord(
+          kind: 'note',
+          id: id,
+          rev: 2,
+          seq: ++server.seq,
+          digest: recordDigest(skewedRow),
+          row: skewedRow,
+        );
+      };
+
+      await expectLater(
+        engine.sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.message,
+            'message',
+            contains("This device's or another device's clock looks wrong"),
+          ),
+        ),
+      );
+      expect(engine.quarantinedRows, 0);
+      expect(repo.getNote(id)!.title, 'local edit');
+      expect(db.clock.last.millis, lessThan(future));
+    },
+  );
+
+  test(
+    'oversized edit replaces prior conflict issue on the same note',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      const id = '00000000-0000-4000-8000-000000000005';
+      repo.createNote(id: id, title: 'base');
+      final engine = CloudSyncEngine(repo, server);
+      await engine.sync();
+
+      final note = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'local conflict',
+        body: note.body,
+        base: note.contentVv,
+      );
+      server.pushFault = (rows) {
+        final existing = server.records['note:$id']!;
+        final row = {...existing.row, 'title': 'remote ${existing.rev + 1}'};
+        server.records['note:$id'] = CloudRecord(
+          kind: 'note',
+          id: id,
+          rev: existing.rev + 1,
+          seq: ++server.seq,
+          digest: recordDigest(row),
+          row: row,
+        );
+        return null;
+      };
+      await engine.sync();
+      expect(engine.quarantinedRows, 1);
+      expect(engine.oversizedRows, isEmpty);
+
+      server.pushFault = null;
+      final after = repo.getRecord(id)!;
+      repo.saveContent(
+        id,
+        title: 'now oversized',
+        body: jsonEncode([
+          {'insert': '${'x' * (181 * 1024)}\n'},
+        ]),
+        base: after.contentVv,
+      );
+      await engine.sync();
+      expect(engine.oversizedRows, {'note:$id'});
+      expect(engine.quarantinedRows, 0);
+    },
+  );
+
+  test(
     'malformed row is quarantined without partially writing the note',
     () async {
       final db = AppDatabase.open(null);

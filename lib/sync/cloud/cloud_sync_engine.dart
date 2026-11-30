@@ -58,9 +58,7 @@ class CloudSyncEngine {
 
   void _retainPushIssue(CloudPushItem item, String issue) {
     final key = '$_issuePrefix${item.kind}:${item.id}';
-    final previous = repo.db.getMeta(key);
-    if (previous?.startsWith('conflict\n') ?? false) return;
-    if (previous != issue) repo.db.setMeta(key, issue);
+    if (repo.db.getMeta(key) != issue) repo.db.setMeta(key, issue);
   }
 
   // Called in the same transaction that records the accepted revision/digest.
@@ -242,7 +240,7 @@ class CloudSyncEngine {
     }
     applyingRemote = true;
     try {
-      repo.storeCloudAttachment(hash, mime!, builder.takeBytes());
+      repo.storeCloudAttachment(hash, mime, builder.takeBytes());
     } finally {
       applyingRemote = false;
     }
@@ -524,6 +522,10 @@ class CloudSyncEngine {
       return;
     }
     final record = NoteRecord.fromJson(remote.row);
+    if ((record.folderId != null && !isCloudV1Id(record.folderId!)) ||
+        (record.conflictOf != null && !isCloudV1Id(record.conflictOf!))) {
+      throw const FormatException('Invalid note reference identity.');
+    }
     final stamps = [
       record.contentHlc,
       record.pinnedHlc,
@@ -736,14 +738,16 @@ class CloudSyncEngine {
         rethrow;
       }
       if (items.length == 1) {
+        final item = items.single;
         repo.db.transaction(
           () => _retainPushIssue(
-            items.single,
+            item,
             e.kind == CloudErrorKind.pushRowTooLarge
                 ? _oversized
                 : _incompatible,
           ),
         );
+        deferred.add((item.kind, item.id));
         return true;
       }
       // The Worker rejected the whole group before writing. Split only on
@@ -860,13 +864,29 @@ Iterable<CloudPushBatch> cloudPushBatches(
 }
 
 final _blobHash = RegExp(r'^[0-9a-f]{64}$');
-final _unrepresentable = RegExp(r'[\x00\uD800-\uDFFF]', unicode: true);
+
+bool _hasUnrepresentableCodeUnit(String text) {
+  final units = text.codeUnits;
+  for (var i = 0; i < units.length; i++) {
+    final unit = units[i];
+    if (unit == 0) return true;
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+      if (i + 1 >= units.length) return true;
+      final next = units[i + 1];
+      if (next < 0xDC00 || next > 0xDFFF) return true;
+      i++;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // JavaScript must round-trip the values exactly and Postgres JSONB does not
 // accept NUL or unpaired surrogates, even when escaped in the request.
 bool _isV1Json(Object? value) => switch (value) {
   null || bool() => true,
-  String text => !_unrepresentable.hasMatch(text),
+  String text => !_hasUnrepresentableCodeUnit(text),
   int number => number >= -9007199254740991 && number <= 9007199254740991,
   Map<String, Object?> map => map.entries.every(
     (entry) => _isV1Json(entry.key) && _isV1Json(entry.value),

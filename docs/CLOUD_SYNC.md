@@ -259,28 +259,48 @@ measured monthly total.
    `observe` calls: rows go through `RemoteApplier`-equivalent merge. When the local
    row is concurrent with the pulled row and a base exists, use
    `threeWayMerge` (section 6). Otherwise use `mergeNotes` (whole-document conflict
-   copy). Clock skew guard (2 days) applies as on LAN. Malformed rows are kept
-   in cloud quarantine, counted in cloud status, and retried before each later
-   pull. A newer cloud row can replace a retained row with the same kind and
-   ID. A pull can advance past an unreadable row only after retaining its
-   complete payload. If retention would exceed 100 cloud entries or 256 KiB for
-   one entry, the whole page and its cursor roll back for retry. LAN quarantine
-   entries survive cloud pulls and remain available for their peer's next
-   session.
+   copy). Cloud validates lowercase v1 UUIDs on record IDs and note `folderId` /
+   `conflictOf` references, and rejects inconsistent revision/digest pairs.
+   Clock skew guard (2 days) applies as on LAN and stops sync without
+   quarantining the row. Malformed rows are kept in cloud quarantine, counted in
+   cloud status, and retried before each later pull. A newer cloud row can
+   replace a retained row with the same kind and ID. A pull can advance past an
+   unreadable row only after retaining its complete payload. If retention would
+   exceed 100 cloud entries or 256 KiB for one entry, the whole page and its
+   cursor roll back for retry. LAN quarantine entries survive cloud pulls and
+   remain available for their peer's next session.
 2. Push: candidates are rows with `local_seq > push_seq` whose digest differs
    from `cloud_notes.digest` (so rows merely received from the server are not
-   echoed back). Send in batches of at most 50 rows / 256 KiB with
-   `baseRev = cloud_notes.rev` (0 if absent). On `200`, update `cloud_notes`
-   (`rev`, `digest`, new base = what was pushed) and advance `push_seq` in one
-   transaction. On `409`, apply the returned conflicts: full current rows are
-   merged locally; a `{kind,id,missing:true}` entry clears stale revision
-   bookkeeping so that record can be retried as a new insert. Then retry, at
-   most 5 rounds, before reporting and backing off.
-3. Blobs: for pushed or pulled notes, attachments with missing bytes are fetched
-   (verify SHA-256 before storing, as on LAN); local blobs missing on the server
-   are checked with `blobs/check` and uploaded in 96 KiB chunks (resume by the
-   returned length). Blobs are uploaded before the notes that reference them are
-   pushed.
+   echoed back). Non-v1 IDs, non-v1 `folderId`/`conflictOf` references,
+   unrepresentable JSON values (NUL, unpaired UTF-16 surrogates, out-of-range
+   numbers), and rows over 180 KiB stay unmodified in the local repository with
+   durable issue state in `local_meta` (`cloud.push_issue.*`) surfaced in cloud
+   status. Eligible rows are batched using the exact encoded UTF-8 `/v1/push`
+   body (`libraryId`, `batchId`, row envelopes, punctuation and escaping), at
+   most 50 rows / 256 KiB, with `baseRev = cloud_notes.rev` (0 if absent). On
+   `200`, update `cloud_notes` (`rev`, `digest`, new base = what was pushed),
+   clear any prior push issue for accepted rows, and advance `cloud.push_seq`
+   only up to the earliest uncompleted sequence. Explicit per-row Worker
+   rejections (`413 row_too_large` or `400 Invalid record`) split the batch to
+   isolate and record only the failing row; network, rate-limit, authorization
+   and clock-skew errors are never reclassified as per-row defects. On `409`,
+   verify `libraryId` and apply the conflict group atomically inside a
+   savepoint: full current rows are merged locally, a `{kind,id,missing:true}`
+   entry clears stale revision bookkeeping, and an unreadable conflict row rolls
+   back the entire conflict group and retains the failed row in cloud
+   quarantine. After 5 unresolved conflict rounds for a record within one sync,
+   its conflict evidence is persisted in `local_meta` and the record is deferred
+   for that run so unrelated valid changes still commit without advancing
+   `cloud.push_seq` past the unresolved edit.
+3. Blobs: planning reads `NoteRepository.cloudAttachmentMetadata()` (including
+   dangling `note_attachments` references) without loading stored blob bytes,
+   then checks hashes with `blobs/check`. Attachment bytes are loaded only for
+   blobs that need missing or partial upload (resuming from the returned length
+   in 96 KiB chunks); missing local bytes with missing/partial remote state,
+   hash mismatches, invalid hashes, or failed transfers remain in
+   `unavailableBlobs` and hold back only the notes referencing them. Missing
+   remote blobs for local placeholders are fetched, SHA-256 verified before
+   storage, and checked before pushing referencing notes.
 4. Folders are records exactly like notes (kind `folder`), pushed before notes.
 
 Every step is idempotent: replaying a pull page or a push batch changes nothing.
@@ -309,8 +329,9 @@ state are per device.
   verified backup (existing export written atomically, then re-read, parsed with
   `parseExport` and compared with the same consistent read snapshot of rows,
   attachments and local sequence),
-  then `library/init`, blobs, folders and notes in batches (progress persisted;
-  resumable after a crash or lost connection), then `library/ready`.
+  then `library/init`, blobs, folders and notes using the same exact UTF-8 push
+  batching and incompatible/oversized deferral rules as regular sync (progress
+  persisted; resumable after a crash or lost connection), then `library/ready`.
 * **Join** (every other device): read-only dry run first. Compare
   `GET /manifest` with local rows by `(kind, id, digest)`, check attachment
   references (`blobs/check` for every hash local notes reference), and folder

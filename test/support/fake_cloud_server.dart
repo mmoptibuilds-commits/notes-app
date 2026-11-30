@@ -20,6 +20,8 @@ class FakeCloudServer implements CloudApi {
   int requestCount = 0;
   int headCalls = 0, changesCalls = 0, pushCalls = 0;
   int blobPutCalls = 0;
+  final pushBodySizes = <int>[];
+  final blobPutOffsets = <(String, int)>[];
   int? failAtRequest;
   int? failStatusAtRequest;
   String? failRetryAfter;
@@ -32,6 +34,7 @@ class FakeCloudServer implements CloudApi {
   String refreshError = 'auth';
   Duration? refreshRetryAfter;
   Future<void> Function()? beforeNextPush;
+  CloudApiException? Function(List<CloudPushItem>)? pushFault;
   Future<void> Function()? beforeMarkReady;
   Duration responseDelay = Duration.zero;
   final records = <String, CloudRecord>{};
@@ -327,6 +330,22 @@ class FakeCloudServer implements CloudApi {
     List<CloudPushItem> incoming,
   ) async {
     pushCalls++;
+    final size = utf8
+        .encode(
+          jsonEncode({
+            'libraryId': id,
+            'batchId': batchId,
+            'rows': [for (final row in incoming) row.toJson()],
+          }),
+        )
+        .length;
+    pushBodySizes.add(size);
+    if (incoming.length > 50 || size > 256 * 1024) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Batch too large.',
+      );
+    }
     await _before();
     final hook = beforeNextPush;
     beforeNextPush = null;
@@ -344,6 +363,7 @@ class FakeCloudServer implements CloudApi {
           'Library is uploading.',
         );
       }
+      if (pushFault?.call(incoming) case final failure?) throw failure;
       final keys = <String>{};
       final conflicts = <Map<String, Object?>>[];
       for (final item in incoming) {
@@ -455,6 +475,7 @@ class FakeCloudServer implements CloudApi {
     Uint8List data,
   ) async {
     blobPutCalls++;
+    blobPutOffsets.add((hash, offset));
     await _before();
     if (size < 0 ||
         size > 20 * 1024 * 1024 ||

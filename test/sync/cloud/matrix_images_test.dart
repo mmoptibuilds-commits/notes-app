@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notes/data/note_repository.dart';
+import 'package:notes/sync/cloud/cloud_sync_engine.dart';
 
 import '../../support/fake_cloud_server.dart';
 import 'matrix_support.dart';
@@ -14,6 +16,79 @@ String _imageBody(String source) => jsonEncode([
 ]);
 
 void main() {
+  test('only missing and partial uploads read attachment bytes', () async {
+    final server = FakeCloudServer();
+    final device = matrixDevice(server);
+    addTearDown(device.close);
+    final repo = _CountingRepository(device);
+    final complete = Uint8List.fromList([1, 3, 5]);
+    final existingHash = repo
+        .putAttachment(complete, 'image/test')
+        .substring(4);
+    server.blobs[existingHash] = complete;
+    final resume = Uint8List.fromList(List.generate(130000, (i) => i & 255));
+    final partialHash = repo.putAttachment(resume, 'image/test').substring(4);
+    await server.putBlobChunk(
+      partialHash,
+      0,
+      resume.length,
+      'image/test',
+      resume.sublist(0, 3000),
+    );
+    final missing = Uint8List.fromList([2, 4, 6]);
+    final missingHash = repo.putAttachment(missing, 'image/test').substring(4);
+    final engine = CloudSyncEngine(repo, server, nowMs: () => matrixNow);
+
+    server.blobPutOffsets.clear();
+    await engine.sync();
+    expect(repo.byteReads, unorderedEquals([partialHash, missingHash]));
+    expect(server.blobPutOffsets.where((e) => e.$1 == partialHash), [
+      (partialHash, 3000),
+      (partialHash, 3000 + 96 * 1024),
+    ]);
+    expect(server.blobPutOffsets, contains((missingHash, 0)));
+    expect(server.blobs[partialHash], resume);
+    expect(server.blobs[missingHash], missing);
+    repo.byteReads.clear();
+    server.blobPutOffsets.clear();
+    await engine.sync();
+    expect(repo.byteReads, isEmpty);
+    expect(server.blobPutOffsets, isEmpty);
+  });
+
+  test('corrupt bytes and dangling links remain visible without blocking other notes', () async {
+    final server = FakeCloudServer();
+    final device = matrixDevice(server);
+    addTearDown(device.close);
+    final repo = device.repo;
+    final validBytes = Uint8List.fromList([1, 2, 3]);
+    final corrupt = repo.putAttachment(validBytes, 'image/test').substring(4);
+    final missing = 'a4' * 32;
+    final invalid = 'legacy-image-id';
+    for (final hash in [corrupt, missing, invalid]) {
+      repo.createNote(title: hash, body: _imageBody('att:$hash'));
+    }
+    final healthy = repo.createNote(title: 'unaffected');
+    device.db.transaction(() {
+      device.db.execute('UPDATE attachments SET data=? WHERE hash=?', [
+        Uint8List.fromList([4, 5, 6]),
+        corrupt,
+      ]);
+      device.db.execute('DELETE FROM attachments WHERE hash=?', [missing]);
+    });
+    final engine = device.engine(server);
+    await engine.sync();
+    expect(engine.unavailableBlobs, {missing, corrupt, invalid});
+    expect(server.blobPutOffsets, isEmpty);
+    expect(server.records.keys, ['note:${healthy.id}']);
+    expect(engine.pushSeq, 0);
+
+    server.blobs[missing] = Uint8List.fromList([4, 5, 6]); // Wrong hash.
+    await engine.sync();
+    expect(repo.attachmentBytes(missing), isNull);
+    expect(engine.unavailableBlobs, contains(missing));
+  });
+
   test(
     'images travel both directions and verify SHA-256 before storing',
     () async {
@@ -166,4 +241,15 @@ void main() {
       expect(server.records.keys, contains('note:${note.id}'));
     },
   );
+}
+
+class _CountingRepository extends NoteRepository {
+  _CountingRepository(MatrixDevice device) : super(device.db);
+  final byteReads = <String>[];
+
+  @override
+  Uint8List? attachmentBytes(String hash) {
+    byteReads.add(hash);
+    return super.attachmentBytes(hash);
+  }
 }

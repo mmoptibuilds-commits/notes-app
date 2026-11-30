@@ -9,6 +9,117 @@ import 'fake_http_client.dart';
 
 void main() {
   test(
+    'push writes exactly the measured UTF-8 bytes and rejects one byte over',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final bodies = <List<int>>[];
+      server.listen((request) async {
+        bodies.add(await request.expand((chunk) => chunk).toList());
+        request.response
+          ..headers.contentType = ContentType.json
+          ..write('{"results":[]}');
+        await request.response.close();
+      });
+      final api = HttpCloudApi(
+        baseUrl: Uri(scheme: 'http', host: '127.0.0.1', port: server.port),
+        sessions: MemoryCloudSessionStore(),
+      );
+      addTearDown(api.close);
+      const library = '11111111-1111-4111-8111-111111111111';
+      const batchId = 'device " \\ 雪 😀 -1800000000000-12345678';
+      final items = [
+        CloudPushItem(
+          'note',
+          '11111111-1111-4111-8111-111111111112',
+          2147483646,
+          'a' * 64,
+          {'title': 'escaped " \\ \t\n 😀', 'body': '雪' * 41000},
+        ),
+        CloudPushItem(
+          'note',
+          '11111111-1111-4111-8111-111111111113',
+          0,
+          'b' * 64,
+          {'body': '雪' * 41000},
+        ),
+      ];
+      List<int> encode() => utf8.encode(
+        jsonEncode({
+          'libraryId': library,
+          'batchId': batchId,
+          'rows': [for (final item in items) item.toJson()],
+        }),
+      );
+      final padding = cloudMaxRequestBytes - encode().length;
+      items.last.row['body'] = '${items.last.row['body']}${'x' * padding}';
+      final expected = encode();
+      expect(expected, hasLength(cloudMaxRequestBytes));
+      await api.push(library, batchId, items);
+      expect(bodies.single, orderedEquals(expected));
+
+      items.last.row['body'] = '${items.last.row['body']}x';
+      await expectLater(
+        api.push(library, batchId, items),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.malformed,
+          ),
+        ),
+      );
+      expect(bodies, hasLength(1));
+    },
+  );
+
+  test(
+    'only a Worker push row error is classified as a row rejection',
+    () async {
+      Future<CloudErrorKind> pushError(int status, String body) async {
+        final api = HttpCloudApi(
+          baseUrl: Uri.parse('https://worker.example.invalid'),
+          sessions: MemoryCloudSessionStore(),
+          client: ScriptedHttpClient((_, _) => (status: status, body: body)),
+        );
+        try {
+          await api.push('library', 'batch', const []);
+          fail('Expected a push error');
+        } on CloudApiException catch (e) {
+          return e.kind;
+        } finally {
+          api.close();
+        }
+      }
+
+      expect(
+        await pushError(413, '{"error":"row_too_large"}'),
+        CloudErrorKind.pushRowTooLarge,
+      );
+      expect(
+        await pushError(413, '{"error":"too_large"}'),
+        CloudErrorKind.malformed,
+      );
+      expect(
+        await pushError(400, '{"error":"input","message":"Invalid record"}'),
+        CloudErrorKind.pushRowRejected,
+      );
+      expect(
+        await pushError(400, '{"error":"input","message":"Invalid batch"}'),
+        CloudErrorKind.malformed,
+      );
+      expect(
+        await pushError(429, '{"error":"row_too_large"}'),
+        CloudErrorKind.rateLimited,
+      );
+      expect(
+        await pushError(409, '{"error":"conflict","conflicts":[{}, null]}'),
+        CloudErrorKind.malformed,
+      );
+    },
+  );
+
+  test(
     'HTTP client talks to a loopback server and sends the stored bearer',
     () async {
       final server = FakeCloudServer();

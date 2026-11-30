@@ -1,3 +1,6 @@
+import 'package:notes/sync/cloud/record_digest.dart';
+
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -11,6 +14,116 @@ import '../../support/fake_cloud_server.dart';
 import 'matrix2_support.dart';
 
 void main() {
+  test(
+    'a malformed conflict rolls back its group and leaves recoverable evidence',
+    () async {
+      final server = FakeCloudServer()..libraryId = matrixLibraryId;
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      db.transaction(() => db.setMeta('cloud.library_id', matrixLibraryId));
+      final engine = CloudSyncEngine(repo, server, nowMs: () => matrixEpoch);
+      const valid = matrixId1, invalid = matrixId2;
+      const unrelated = '50000000-0000-4000-8000-000000000123';
+      for (final id in [valid, invalid]) {
+        repo.createNote(id: id, title: 'base');
+      }
+      await engine.sync();
+      final original = server.records['note:$invalid']!;
+      final raw = <String, Object?>{'id': invalid, 'title': 7};
+      final malformed = CloudRecord(
+        kind: 'note',
+        id: invalid,
+        rev: 2,
+        seq: 3,
+        digest: recordDigest(raw),
+        row: raw,
+      );
+      void edit(String id, String title) {
+        final note = repo.getRecord(id)!;
+        repo.saveContent(
+          id,
+          title: title,
+          body: note.body,
+          base: note.contentVv,
+        );
+      }
+
+      edit(valid, 'saved before missing response');
+      edit(invalid, 'saved before unreadable response');
+      repo.createNote(id: unrelated, title: 'unaffected');
+      final cursor = engine.pushSeq;
+
+      server.beforeNextPush = () async {
+        server.records.remove('note:$valid');
+        server.records['note:$invalid'] = malformed;
+        server.seq = 3;
+        // After conflict verification, simulate a dropped follow-up pull.
+        server.failAtRequest = server.requestCount + 2;
+      };
+      await expectLater(
+        engine.sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.network,
+          ),
+        ),
+      );
+      expect(engine.pushSeq, cursor);
+      expect(engine.pullSeq, 2);
+      expect(repo.getNote(valid)!.title, 'saved before missing response');
+      expect(repo.getNote(invalid)!.title, 'saved before unreadable response');
+      expect(
+        db.select('SELECT rev FROM cloud_notes WHERE id=?', [
+          valid,
+        ]).single['rev'],
+        1,
+      );
+      expect(
+        jsonDecode(
+          db
+                  .select("SELECT raw FROM quarantine WHERE peer_id='cloud'")
+                  .single['raw']
+              as String,
+        ),
+        malformed.toJson(),
+      );
+      expect(
+        server.records,
+        hasLength(1),
+      ); // The Worker rejected the whole group.
+
+      edit(invalid, 'local edit after quarantine');
+      await engine.sync();
+      expect(engine.quarantinedRows, 1);
+      expect(
+        server.records['note:$valid']!.row['title'],
+        'saved before missing response',
+      );
+      expect(server.records['note:$unrelated']!.row['title'], 'unaffected');
+      expect(server.records['note:$invalid']!.toJson(), malformed.toJson());
+      expect(engine.pushSeq, lessThan(db.currentSeq));
+
+      server.records['note:$invalid'] = CloudRecord(
+        kind: original.kind,
+        id: invalid,
+        rev: 3,
+        seq: ++server.seq,
+        digest: original.digest,
+        row: original.row,
+      );
+      await engine.sync();
+      expect(
+        server.records['note:$invalid']!.row['title'],
+        'local edit after quarantine',
+      );
+      expect(engine.quarantinedRows, 0);
+      expect(engine.pushSeq, db.currentSeq);
+    },
+  );
+
   for (var request = 1; request <= 5; request++) {
     test(
       'upload resumes after request $request without duplicate records',

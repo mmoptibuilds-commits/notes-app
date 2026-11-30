@@ -197,19 +197,26 @@ class CloudService extends ChangeNotifier {
       : repo.db.getMeta('cloud.library_id') == null
       ? CloudPhase.signedIn
       : (_lastSync == null ? CloudPhase.signedIn : CloudPhase.ready);
-  CloudStatus get status => CloudStatus(
-    phase: phase,
-    syncing: _syncing,
-    lastSyncAt: _lastSync,
-    lastError: _lastError,
-    pendingRows: _pendingCount,
-    uploadProgress: engine.progress,
-    joinProgress: _joinProgress,
-    needsAttention: _needsAttention,
-    oversizedRows: engine.oversizedRows.length,
-    oversizedAttachments: engine.oversizedAttachments.length,
-    quarantinedRows: engine.quarantinedRows,
-  );
+  CloudStatus get status {
+    final oversizedRows = engine.oversizedRows.length;
+    final quarantinedRows = engine.quarantinedRows;
+    return CloudStatus(
+      phase: phase,
+      syncing: _syncing,
+      lastSyncAt: _lastSync,
+      lastError:
+          _lastError ?? _recordIssueMessage(oversizedRows, quarantinedRows),
+      pendingRows: _pendingCount,
+      uploadProgress: engine.progress,
+      joinProgress: _joinProgress,
+      needsAttention:
+          _needsAttention || oversizedRows > 0 || quarantinedRows > 0,
+      oversizedRows: oversizedRows,
+      oversizedAttachments: engine.oversizedAttachments.length,
+      quarantinedRows: quarantinedRows,
+    );
+  }
+
   int get _pendingCount => repo
       .cloudRecordsSince(
         int.tryParse(repo.db.getMeta('cloud.push_seq') ?? '') ?? 0,
@@ -558,96 +565,24 @@ class CloudService extends ChangeNotifier {
       var done = resumingUpload
           ? int.tryParse(repo.db.getMeta('cloud.upload_progress') ?? '') ?? 0
           : 0;
+      var uploadCursor = uploadSnapshotSeq;
+      String batchId(int seq) => 'upload-${repo.db.deviceId}-$seq';
       for (final kind in ['folder', 'note']) {
-        final rows = snapshot.records
-            .where((r) => r.seq <= uploadSnapshotSeq && r.kind == kind)
-            .where((r) {
-              final rowId = switch (r.record) {
-                NoteRecord n => n.id,
-                FolderRecord f => f.id,
-                _ => '',
-              };
-              final saved = repo.db.select(
-                'SELECT digest FROM cloud_notes WHERE kind=? AND id=?',
-                [kind, rowId],
-              );
-              return saved.isEmpty ||
-                  saved.first['digest'] != recordDigest(r.record);
-            })
-            .toList();
-        final eligibleRows = <({int seq, String kind, Object record})>[];
-        for (final row in rows) {
-          final json = switch (row.record) {
-            NoteRecord note => note.toJson(),
-            FolderRecord folder => folder.toJson(),
-            _ => const <String, Object?>{},
-          };
-          if (utf8.encode(jsonEncode(json)).length > 180 * 1024) {
-            engine.oversizedRows.add('$kind:${json['id']}');
-          } else {
-            eligibleRows.add(row);
+        final eligible = <CloudPushCandidate>[];
+        for (final row in snapshot.records) {
+          if (row.seq > uploadSnapshotSeq || row.kind != kind) continue;
+          final item = engine.pendingPush(kind, cloudRecordJson(row.record));
+          if (item == null) continue;
+          if (engine.deferIncompatiblePush(item)) {
+            if (row.seq <= uploadCursor) uploadCursor = row.seq - 1;
+            continue;
           }
+          eligible.add((seq: row.seq, item: item));
         }
-        final batches = _boundedUploadBatches(eligibleRows);
-        for (final batch in batches) {
-          final push = [
-            for (final r in batch)
-              () {
-                final row = switch (r.record) {
-                  NoteRecord n => n.toJson(),
-                  FolderRecord f => f.toJson(),
-                  _ => throw StateError('bad record'),
-                };
-                final old = repo.db.select(
-                  'SELECT rev FROM cloud_notes WHERE kind=? AND id=?',
-                  [kind, row['id']],
-                );
-                return CloudPushItem(
-                  kind,
-                  row['id'] as String,
-                  old.isEmpty ? 0 : old.first['rev'] as int,
-                  recordDigest(row),
-                  row,
-                );
-              }(),
-          ];
-          final results = await api.push(
-            id,
-            'upload-${repo.db.deviceId}-${batch.first.seq}',
-            push,
-          );
-          if (results.length != push.length ||
-              push.any(
-                (item) => !results.any(
-                  (result) => result.kind == item.kind && result.id == item.id,
-                ),
-              )) {
-            throw const CloudApiException(
-              CloudErrorKind.malformed,
-              'Cloud returned incomplete upload results.',
-            );
-          }
-          repo.db.transaction(() {
-            for (final result in results) {
-              final sent = push.firstWhere((item) => item.id == result.id);
-              final row = sent.row;
-              repo.db.execute(
-                '''INSERT INTO cloud_notes(kind,id,rev,digest,base_title,base_body,base_vv,base_hlc)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET rev=excluded.rev,digest=excluded.digest,
-                base_title=excluded.base_title,base_body=excluded.base_body,base_vv=excluded.base_vv,base_hlc=excluded.base_hlc''',
-                [
-                  kind,
-                  result.id,
-                  result.rev,
-                  sent.digest,
-                  kind == 'note' ? row['title'] : row['name'],
-                  kind == 'note' ? row['body'] : null,
-                  kind == 'note' ? jsonEncode(row['contentVv']) : null,
-                  kind == 'note' ? row['contentHlc'] : null,
-                ],
-              );
-            }
-          });
+        for (final batch in cloudPushBatches(id, batchId, eligible)) {
+          final push = [for (final row in batch.rows) row.item];
+          final results = await api.push(id, batch.id, push);
+          engine.savePushResults(push, results);
           done += results.length;
           engine.progress = CloudSyncProgress(uploaded: done, total: total);
           repo.db.transaction(
@@ -655,18 +590,6 @@ class CloudService extends ChangeNotifier {
           );
           onProgress?.call(engine.progress);
           notifyListeners();
-        }
-      }
-      var uploadCursor = uploadSnapshotSeq;
-      for (final item in snapshot.records) {
-        final itemId = switch (item.record) {
-          NoteRecord note => note.id,
-          FolderRecord folder => folder.id,
-          _ => '',
-        };
-        if (engine.oversizedRows.contains('${item.kind}:$itemId')) {
-          uploadCursor = item.seq - 1;
-          break;
         }
       }
       repo.db.transaction(
@@ -720,7 +643,7 @@ class CloudService extends ChangeNotifier {
       for (final x in page.items) {
         final key = '${x.kind}:${x.id}';
         if ((x.kind != 'note' && x.kind != 'folder') ||
-            !_validManifestId(x.id) ||
+            !isCloudV1Id(x.id) ||
             !RegExp(r'^[0-9a-f]{64}$').hasMatch(x.digest) ||
             key.compareTo(previous) <= 0) {
           throw const CloudApiException(
@@ -791,10 +714,6 @@ class CloudService extends ChangeNotifier {
       folderReferenceErrors: badFolders,
     );
   }
-
-  bool _validManifestId(String value) => RegExp(
-    r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
-  ).hasMatch(value);
 
   Future<void> join(JoinReport report) async {
     // Re-run the dry run at the point of action so stale UI state cannot
@@ -899,17 +818,14 @@ class CloudService extends ChangeNotifier {
         if (engine.unavailableBlobs.isNotEmpty) {
           messages.add('Some attachments could not sync and will be retried.');
         }
-        if (engine.oversizedRows.isNotEmpty) {
-          messages.add('Some notes are too large to sync.');
-        }
         if (engine.oversizedAttachments.isNotEmpty) {
           messages.add('Some attachments are too large to sync.');
         }
-        if (engine.quarantinedRows > 0) {
-          messages.add(
-            '${engine.quarantinedRows} cloud records need attention.',
-          );
-        }
+        final issue = _recordIssueMessage(
+          engine.oversizedRows.length,
+          engine.quarantinedRows,
+        );
+        if (issue != null) messages.add(issue);
         _lastError = messages.join(' ');
         _needsAttention = true;
       } else {
@@ -1126,34 +1042,11 @@ class CloudService extends ChangeNotifier {
 String _base64Url(List<int> bytes) =>
     base64Url.encode(bytes).replaceAll('=', '');
 
-List<List<({int seq, String kind, Object record})>> _boundedUploadBatches(
-  List<({int seq, String kind, Object record})> rows,
-) {
-  final batches = <List<({int seq, String kind, Object record})>>[];
-  var current = <({int seq, String kind, Object record})>[];
-  var bytes = 0;
-  for (final row in rows) {
-    final json = switch (row.record) {
-      NoteRecord note => note.toJson(),
-      FolderRecord folder => folder.toJson(),
-      _ => const <String, Object?>{},
-    };
-    final size = utf8.encode(jsonEncode(json)).length + 128;
-    if (utf8.encode(jsonEncode(json)).length > 180 * 1024) {
-      throw const CloudApiException(
-        CloudErrorKind.malformed,
-        'A record is too large to upload.',
-      );
-    }
-    if (current.isNotEmpty &&
-        (current.length >= 50 || bytes + size > 256 * 1024)) {
-      batches.add(current);
-      current = <({int seq, String kind, Object record})>[];
-      bytes = 0;
-    }
-    current.add(row);
-    bytes += size;
-  }
-  if (current.isNotEmpty) batches.add(current);
-  return batches;
+String? _recordIssueMessage(int oversized, int quarantined) {
+  final messages = [
+    if (oversized > 0) 'Some records are too large to sync.',
+    if (quarantined == 1) '1 cloud record needs attention.',
+    if (quarantined > 1) '$quarantined cloud records need attention.',
+  ];
+  return messages.isEmpty ? null : messages.join(' ');
 }

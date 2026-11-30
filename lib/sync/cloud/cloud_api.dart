@@ -5,6 +5,20 @@ import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+const cloudMaxRequestBytes = 256 * 1024;
+const cloudMaxPushRowBytes = 180 * 1024;
+const cloudMaxPushRows = 50;
+
+int cloudJsonSize(Object json) => utf8.encode(jsonEncode(json)).length;
+
+final _v1Id = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+);
+
+// Postgres emits lowercase UUIDs in v1 envelopes. Installed clients require
+// the envelope key to equal the row ID exactly.
+bool isCloudV1Id(String id) => id.length == 36 && _v1Id.hasMatch(id);
+
 enum CloudErrorKind {
   unauthorized,
   conflict,
@@ -14,6 +28,8 @@ enum CloudErrorKind {
   server,
   network,
   malformed,
+  pushRowTooLarge,
+  pushRowRejected,
 }
 
 class CloudApiException implements Exception {
@@ -198,6 +214,16 @@ class CloudPushItem {
   };
 }
 
+Map<String, Object?> cloudPushBody(
+  String libraryId,
+  String batchId,
+  List<CloudPushItem> rows,
+) => {
+  'libraryId': libraryId,
+  'batchId': batchId,
+  'rows': [for (final row in rows) row.toJson()],
+};
+
 class CloudPushResult {
   const CloudPushResult(this.kind, this.id, this.rev, this.seq, this.unchanged);
   final String kind, id;
@@ -372,14 +398,22 @@ class HttpCloudApi implements CloudApi {
     String batchId,
     List<CloudPushItem> rows,
   ) async {
+    if (rows.length > cloudMaxPushRows) {
+      throw const CloudApiException(
+        CloudErrorKind.malformed,
+        'Cloud request has too many records.',
+      );
+    }
+    if (rows.any((item) => cloudJsonSize(item.row) > cloudMaxPushRowBytes)) {
+      throw const CloudApiException(
+        CloudErrorKind.pushRowTooLarge,
+        'A cloud push record exceeds the size limit.',
+      );
+    }
     final j = await _json(
       'POST',
       '/v1/push',
-      body: {
-        'libraryId': libraryId,
-        'batchId': batchId,
-        'rows': [for (final r in rows) r.toJson()],
-      },
+      body: cloudPushBody(libraryId, batchId, rows),
     );
     return [
       for (final r in j['results'] as List)
@@ -567,13 +601,21 @@ class HttpCloudApi implements CloudApi {
     if (result.statusCode < 200 || result.statusCode >= 300) {
       final decoded = _tryJson(result.bytes);
       final err = decoded?['error'];
+      final push = method == 'POST' && uri.path == '/v1/push';
       final kind = switch (result.statusCode) {
+        400
+            when push &&
+                err == 'input' &&
+                decoded?['message'] == 'Invalid record' =>
+          CloudErrorKind.pushRowRejected,
         401 =>
           err == 'auth'
               ? CloudErrorKind.unauthorized
               : CloudErrorKind.malformed,
         404 => CloudErrorKind.notFound,
         409 => CloudErrorKind.conflict,
+        413 when push && err == 'row_too_large' =>
+          CloudErrorKind.pushRowTooLarge,
         429 => CloudErrorKind.rateLimited,
         >= 500 => CloudErrorKind.server,
         _ => CloudErrorKind.malformed,
@@ -582,12 +624,22 @@ class HttpCloudApi implements CloudApi {
           method == 'GET' &&
           uri.path == '/v1/library' &&
           result.statusCode == 404;
+      final conflicts = decoded?['conflicts'];
+      if (kind == CloudErrorKind.conflict &&
+          conflicts != null &&
+          (conflicts is! List ||
+              conflicts.any((row) => row is! Map<String, Object?>))) {
+        throw const CloudApiException(
+          CloudErrorKind.malformed,
+          'Cloud returned an invalid conflict response.',
+        );
+      }
       final errorKind = err == 'library' && !emptyLibraryLookup
           ? CloudErrorKind.libraryMismatch
           : kind;
       throw CloudApiException(
         errorKind,
-        err == 'row_too_large'
+        err == 'row_too_large' && !push
             ? 'Cloud change row exceeds the requested page size.'
             : err == 'devices'
             ? 'Five devices already use cloud sync. Remove one in Cloud sync settings first.'
@@ -603,11 +655,13 @@ class HttpCloudApi implements CloudApi {
                 CloudErrorKind.rateLimited => 'Cloud sync is temporarily busy.',
                 CloudErrorKind.server =>
                   'Cloud sync is temporarily unavailable.',
+                CloudErrorKind.pushRowTooLarge =>
+                  'A cloud push record exceeds the size limit.',
                 _ => 'Cloud request could not be completed.',
               },
         currentRows: [
-          for (final r in decoded?['conflicts'] as List? ?? const [])
-            if (r is Map) r.cast<String, Object?>(),
+          if (errorKind == CloudErrorKind.conflict && conflicts is List)
+            for (final row in conflicts) row as Map<String, Object?>,
         ],
         retryAfter: result.retryAfter == null
             ? null
@@ -635,7 +689,8 @@ class HttpCloudApi implements CloudApi {
     try {
       final total = Stopwatch()..start();
       final encodedBody = body == null ? null : jsonEncode(body);
-      if (encodedBody != null && utf8.encode(encodedBody).length > 256 * 1024) {
+      if (encodedBody != null &&
+          utf8.encode(encodedBody).length > cloudMaxRequestBytes) {
         throw const CloudApiException(
           CloudErrorKind.malformed,
           'Cloud request is too large.',

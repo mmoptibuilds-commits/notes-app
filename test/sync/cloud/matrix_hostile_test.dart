@@ -1,3 +1,8 @@
+import 'matrix_support.dart' show matrixDevice, syncedDump;
+import '../../support/fake_cloud_server.dart';
+
+import 'package:notes/importer/legacy_backup.dart';
+import 'package:notes/data/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'dart:typed_data';
@@ -12,6 +17,117 @@ import 'package:notes/sync/cloud/record_digest.dart';
 import 'matrix2_support.dart';
 
 void main() {
+  test('legacy IDs and references retain their exact local identity', () async {
+    final server = FakeCloudServer();
+    final a = matrixDevice(server);
+    final b = matrixDevice(server);
+    addTearDown(a.close);
+    addTearDown(b.close);
+    const v4 = 'a0000000-0000-4000-8000-000000000001';
+    const v8 = 'a0000000-0000-8000-a000-000000000002';
+    const uppercase = 'A0000000-0000-4000-8000-000000000003';
+    const unsupported = 'a0000000-0000-9000-8000-000000000004';
+    const badFolderRef = 'a0000000-0000-4000-8000-000000000005';
+    const badConflictRef = 'a0000000-0000-4000-8000-000000000006';
+    const goodConflictRef = 'a0000000-0000-4000-8000-000000000007';
+    const malformed = ' Not a UUID ';
+    const ids = [
+      malformed,
+      37,
+      uppercase,
+      unsupported,
+      v4,
+      v8,
+      badFolderRef,
+      badConflictRef,
+      goodConflictRef,
+    ];
+    LegacyBackupImporter(a.repo).import(
+      jsonEncode({
+        'version': 11,
+        'notes': [
+          for (final id in ids)
+            {
+              'id': id,
+              'title': 'Imported $id',
+              'content': 'Synthetic body',
+              'dateCreated': 1700000000000,
+              'dateModified': 1700000000000,
+              'category': 'Imported folder',
+            },
+        ],
+      }),
+    );
+
+    final folder = a.repo.listFolders().single.id;
+    final oldFolder = a.repo.getFolderRecord(folder)!;
+    final source = a.repo.putAttachment(
+      Uint8List.fromList([1, 4, 7]),
+      'image/test',
+    );
+    void attach(String id) {
+      final original = a.repo.getRecord(id)!;
+      a.repo.saveContent(
+        id,
+        title: original.title,
+        base: original.contentVv,
+        body: jsonEncode([
+          {
+            'insert': {'image': source},
+          },
+          {'insert': '\n'},
+        ]),
+      );
+    }
+
+    attach('37');
+    attach(v4);
+    a.db.transaction(() {
+      a.repo.writeFolderRecord(
+        FolderRecord.fromJson({...oldFolder.toJson(), 'id': 'legacy-folder'}),
+      );
+      for (final (id, field) in [
+        (badFolderRef, 'folderId'),
+        (badConflictRef, 'conflictOf'),
+        (goodConflictRef, 'conflictOf'),
+      ]) {
+        final row = a.repo.getRecord(id)!.toJson();
+        row[field] = switch (id) {
+          badFolderRef => 'legacy-folder',
+          badConflictRef => '37',
+          _ => v8,
+        };
+        a.repo.writeRecord(NoteRecord.fromJson(row));
+      }
+    });
+    final before = syncedDump(a);
+    final engine = a.engine(server);
+    await engine.sync();
+    await b.engine(server).sync();
+
+    expect(syncedDump(a), before);
+    expect(engine.quarantinedRows, 7);
+    expect(engine.pushSeq, lessThan(a.db.currentSeq));
+    expect(
+      server.records.keys,
+      unorderedEquals([
+        'folder:$folder',
+        'note:$v4',
+        'note:$v8',
+        'note:$goodConflictRef',
+      ]),
+    );
+    expect(b.repo.getFolderRecord(folder)!.toJson(), oldFolder.toJson());
+    expect(b.repo.getNote(v4)!.folderId, folder);
+    expect(b.repo.getNote(goodConflictRef)!.conflictOf, v8);
+    expect(b.repo.getAttachment(source), [1, 4, 7]);
+    expect(a.repo.getNote('37')!.body, contains(source));
+    for (final id in [v4, v8, goodConflictRef]) {
+      expect(b.repo.getRecord(id)!.toJson(), a.repo.getRecord(id)!.toJson());
+    }
+    expect(b.engine(server).pullSeq, server.seq);
+  });
+
   test('HTTP timeout is bounded and a later healthy response works', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     var requests = 0;

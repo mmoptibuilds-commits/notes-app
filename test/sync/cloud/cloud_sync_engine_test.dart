@@ -13,6 +13,119 @@ import 'package:notes/sync/peers.dart';
 import '../../support/fake_cloud_server.dart';
 
 void main() {
+  test(
+    'explicit push row rejection is isolated and clears after a repair',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      final engine = CloudSyncEngine(repo, server);
+      const bad = 'd0000000-0000-4000-8000-00000000000a';
+      const good = 'd0000000-0000-4000-8000-00000000000b';
+      repo.createNote(id: bad, title: 'rejected');
+      repo.createNote(id: good, title: 'healthy');
+      server.pushFault = (rows) =>
+          rows.any((row) => row.row['title'] == 'rejected')
+          ? const CloudApiException(
+              CloudErrorKind.pushRowTooLarge,
+              'Rejected row.',
+            )
+          : null;
+
+      await engine.sync();
+      expect(server.pushCalls, 3); // whole group, rejected row, healthy row
+      expect(server.records.keys, ['note:$good']);
+      expect(engine.pushSeq, 0);
+      expect(CloudSyncEngine(repo, server).oversizedRows, {'note:$bad'});
+      final note = repo.getNote(bad)!;
+      repo.saveContent(
+        bad,
+        title: 'repaired',
+        body: note.body,
+        base: note.contentVv,
+      );
+      await engine.sync();
+      expect(server.records['note:$bad']!.row['title'], 'repaired');
+      expect(server.records['note:$good']!.rev, 1);
+      expect(engine.oversizedRows, isEmpty);
+      expect(engine.pushSeq, db.currentSeq);
+    },
+  );
+
+  test(
+    'network, rate limit and revocation never split or blame push rows',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+      final engine = CloudSyncEngine(repo, server);
+      repo.createNote(title: 'one');
+      repo.createNote(title: 'two');
+      for (final kind in [
+        CloudErrorKind.network,
+        CloudErrorKind.rateLimited,
+        CloudErrorKind.unauthorized,
+      ]) {
+        final before = server.pushCalls;
+        server.pushFault = (_) => CloudApiException(
+          kind,
+          'Synthetic request failure.',
+          retryAfter: const Duration(seconds: 8),
+        );
+        await expectLater(
+          engine.sync(),
+          throwsA(
+            isA<CloudApiException>()
+                .having((e) => e.kind, 'kind', kind)
+                .having(
+                  (e) => e.retryAfter,
+                  'backoff',
+                  const Duration(seconds: 8),
+                ),
+          ),
+        );
+        expect(server.pushCalls, before + 1);
+        expect(server.records, isEmpty);
+        expect(engine.quarantinedRows, 0);
+        expect(engine.oversizedRows, isEmpty);
+        expect(engine.pushSeq, 0);
+      }
+      server.pushFault = null;
+      await engine.sync();
+      expect(server.records, hasLength(2));
+    },
+  );
+
+  test(
+    'push splits at the UTF-8 request ceiling including its envelope',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() => db.setMeta('cloud.library_id', server.libraryId));
+
+      for (var i = 1; i <= 2; i++) {
+        repo.createNote(
+          id: 'd0000000-0000-4000-8000-00000000000$i',
+          title: 'Unicode "quote" \\ snow 雪 😀',
+          body: jsonEncode([
+            {'insert': '${'雪' * 43_440}\n'},
+          ]),
+        );
+      }
+
+      await CloudSyncEngine(repo, server, nowMs: () => 1800000000000).sync();
+      expect(server.records, hasLength(2));
+      expect(server.pushBodySizes, hasLength(2));
+      expect(server.pushBodySizes, everyElement(lessThanOrEqualTo(256 * 1024)));
+    },
+  );
+
   test('local note pushes once and a second device pulls it', () async {
     final dbA = AppDatabase.open(null);
     final dbB = AppDatabase.open(null);

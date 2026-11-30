@@ -12,6 +12,66 @@ import 'package:notes/sync/cloud/record_digest.dart';
 import '../../support/fake_cloud_server.dart';
 
 void main() {
+  test('first upload splits at the same UTF-8 push limit', () async {
+    final db = AppDatabase.open(null);
+    addTearDown(db.close);
+    final dir = await Directory.systemTemp.createTemp('notes-upload-size-');
+    addTearDown(() => dir.delete(recursive: true));
+    final repo = NoteRepository(db);
+    final server = FakeCloudServer()..state = 'empty';
+    final sessions = MemoryCloudSessionStore()
+      ..session = const CloudSession(
+        deviceId: 'test-device',
+        access: 'fake',
+        accessExp: 0,
+        refresh: 'fake',
+      );
+    final service = CloudService(
+      repo: repo,
+      api: server,
+      sessions: sessions,
+      dataDir: dir.path,
+      deviceName: 'Synthetic',
+      loginLauncher: null,
+      unavailable: false,
+    );
+    addTearDown(service.dispose);
+    for (var i = 1; i <= 2; i++) {
+      repo.createNote(
+        id: 'd0000000-0000-4000-8000-00000000000$i',
+        title: 'Unicode "quote" \\ snow 雪 😀',
+        body: jsonEncode([
+          {'insert': '${'雪' * 43_440}\n'},
+        ]),
+      );
+    }
+
+    const legacyId = 'existing imported id';
+    repo.createNote(id: legacyId, title: 'local legacy note');
+    await service.uploadLibrary(await service.createVerifiedBackup());
+    expect(repo.getNote(legacyId)?.title, 'local legacy note');
+    expect(service.status.needsAttention, isTrue);
+    expect(service.status.quarantinedRows, 1);
+    final restored = CloudService(
+      repo: repo,
+      api: server,
+      sessions: sessions,
+      dataDir: dir.path,
+      deviceName: 'Synthetic',
+      loginLauncher: null,
+      unavailable: false,
+    );
+    addTearDown(restored.dispose);
+    expect(restored.status.needsAttention, isTrue);
+    expect(
+      restored.status.lastError,
+      contains('1 cloud record needs attention'),
+    );
+    expect(server.records, hasLength(2));
+    expect(server.pushBodySizes, hasLength(2));
+    expect(server.pushBodySizes, everyElement(lessThanOrEqualTo(256 * 1024)));
+  });
+
   test('polling pulls only on head advance and local edits debounce', () async {
     final db = AppDatabase.open(null);
     addTearDown(db.close);

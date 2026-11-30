@@ -77,7 +77,7 @@ class FakeCloudService extends CloudService {
   Future<CloudLibraryInfo> libraryInfo() async {
     final lib = remoteLibrary;
     if (lib == null) {
-      throw const CloudApiException(CloudErrorKind.notFound, 'x');
+      throw const CloudApiException(CloudErrorKind.libraryMissing, 'x');
     }
     return lib;
   }

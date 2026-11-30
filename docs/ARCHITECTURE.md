@@ -745,11 +745,15 @@ that sync receives a new retry deadline. Android pushes waiting edits when it
 is paused, before it stops. A changed library ID stops automatic sync and
 persists a device-local re-link marker so the card remains visible after a
 restart. A checked, explicitly confirmed re-link, accepted new link, or
-sign-out clears the marker.
+sign-out clears both library-state markers. Sign-out keeps the saved library ID
+and local notes; a later sign-in classifies the current response again and does
+not create or link a replacement library.
 A missing library has a separate state: automatic resume does not create a new
 library. The user can create one only after a verified backup and explicit
 re-upload confirmation; accepting its new ID resets `cloud_notes` and both
 cursors in the same transaction while keeping all local notes and pending edits.
+An uploading response owned by another device stays retryable with backoff and
+is shown as a cloud-library re-upload status; it never creates a re-link marker.
 Only one sync runs at once; a request received during a run queues one follow-up.
 Android stops polling when paused and runs foreground-only; Linux runs while open or
 minimized and stops on quit. Active cloud sync suppresses LAN auto-sync; manual

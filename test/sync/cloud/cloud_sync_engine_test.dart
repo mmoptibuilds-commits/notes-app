@@ -11,8 +11,100 @@ import 'package:notes/sync/cloud/record_digest.dart';
 import 'package:notes/sync/peers.dart';
 
 import '../../support/fake_cloud_server.dart';
+import 'fake_http_client.dart';
 
 void main() {
+  test(
+    'a null change-page library ID is surfaced as a missing library',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      db.transaction(() => db.setMeta('cloud.library_id', 'linked-library'));
+      final api = HttpCloudApi(
+        baseUrl: Uri.parse('https://worker.example.invalid'),
+        sessions: MemoryCloudSessionStore(),
+        client: ScriptedHttpClient(
+          (_, uri) => uri.path == '/v1/changes'
+              ? (
+                  status: 200,
+                  body: '{"libraryId":null,"rows":[],"next":0,"more":false,"head":0}',
+                )
+              : (status: 500, body: '{"error":"unexpected"}'),
+        ),
+      );
+      addTearDown(api.close);
+
+      await expectLater(
+        CloudSyncEngine(repo, api).sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (error) => error.kind,
+            'kind',
+            CloudErrorKind.libraryMissing,
+          ),
+        ),
+      );
+      expect(db.getMeta('cloud.pull_seq'), isNull);
+    },
+  );
+
+  test(
+    'a blob upload No library response escapes attachment handling',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final source = repo.putAttachment(
+        Uint8List.fromList([1, 2, 3]),
+        'image/test',
+      );
+      repo.createNote(
+        id: '00000000-0000-4000-8000-00000000e101',
+        title: 'attachment reference',
+        body: jsonEncode([
+          {
+            'insert': {'image': source},
+          },
+          {'insert': '\n'},
+        ]),
+      );
+      db.transaction(() => db.setMeta('cloud.library_id', 'linked-library'));
+      final hash = source.substring(attachmentScheme.length);
+      final api = HttpCloudApi(
+        baseUrl: Uri.parse('https://worker.example.invalid'),
+        sessions: MemoryCloudSessionStore(),
+        client: ScriptedHttpClient((_, uri) {
+          if (uri.path == '/v1/changes') {
+            return (
+              status: 200,
+              body: '{"libraryId":"linked-library","rows":[],"next":0,"more":false,"head":0}',
+            );
+          }
+          if (uri.path == '/v1/blobs/check') {
+            return (status: 200, body: '{"missing":["$hash"],"partial":{}}');
+          }
+          return (
+            status: 404,
+            body: '{"error":"library","message":"No library"}',
+          );
+        }),
+      );
+      addTearDown(api.close);
+
+      await expectLater(
+        CloudSyncEngine(repo, api).sync(),
+        throwsA(
+          isA<CloudApiException>().having(
+            (error) => error.kind,
+            'kind',
+            CloudErrorKind.libraryMissing,
+          ),
+        ),
+      );
+    },
+  );
+
   test(
     'explicit push row rejection is isolated and clears after a repair',
     () async {

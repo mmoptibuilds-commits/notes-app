@@ -46,7 +46,7 @@ class _CloudScreenState extends State<CloudScreen> {
     try {
       return await cloud.libraryInfo();
     } on CloudApiException catch (e) {
-      if (e.kind == CloudErrorKind.notFound) return null;
+      if (e.kind == CloudErrorKind.libraryMissing) return null;
       rethrow;
     }
   }
@@ -87,6 +87,8 @@ class _CloudScreenState extends State<CloudScreen> {
           'This server is private. Sign in with your own Google account.',
         CloudErrorKind.network =>
           'You appear to be offline. Check your connection and try again.',
+        CloudErrorKind.libraryMissing ||
+        CloudErrorKind.libraryUploading => error.message,
         _ => error.message,
       };
     }
@@ -311,6 +313,10 @@ class _CloudScreenState extends State<CloudScreen> {
       const Text(
         'Upload is in progress. It can resume after you leave this screen.',
       ),
+      if (cloud.status.lastError case final message?) ...[
+        const SizedBox(height: 8),
+        Text(message),
+      ],
       _progress(cloud.status.uploadProgress),
       _button(
         'Resume upload',
@@ -467,6 +473,11 @@ class _CloudScreenState extends State<CloudScreen> {
             color: s.needsAttention ? AppPalette.of(context).danger : null,
           ),
         ),
+        if (s.needsAttention && s.lastError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(s.lastError!),
+          ),
         if (s.lastSyncAt != null)
           Padding(
             padding: const EdgeInsets.only(top: 4),

@@ -167,7 +167,7 @@ void main() {
     },
   );
 
-  test('an active previous uploader keeps recovery 409 retryable', () async {
+  test('an active previous uploader is classified as uploading', () async {
     final server = FakeCloudServer(deviceId: 'new-device')
       ..libraryId = 'library-id'
       ..state = 'uploading'
@@ -190,11 +190,11 @@ void main() {
       api.recoverUpload('library-id', 7, 'old-device'),
       throwsA(
         isA<CloudApiException>()
-            .having((e) => e.kind, 'kind', CloudErrorKind.conflict)
+            .having((e) => e.kind, 'kind', CloudErrorKind.libraryUploading)
             .having(
               (e) => e.message,
               'message',
-              contains('changed on another device'),
+              contains('being re-uploaded by another device'),
             ),
       ),
     );
@@ -236,11 +236,16 @@ void main() {
   });
 
   test(
-    'an empty library response is not found only on GET /v1/library',
+    'an empty library response is classified as missing on library routes',
     () async {
       const workerBody = '{"error":"library","message":"No library"}';
 
-      HttpCloudApi apiFor(int status, String body, {bool signedIn = true}) {
+      HttpCloudApi apiFor(
+        int status,
+        String body, {
+        bool signedIn = true,
+        String? libraryBody,
+      }) {
         final sessions = MemoryCloudSessionStore();
         if (signedIn) {
           sessions.session = const CloudSession(
@@ -253,9 +258,12 @@ void main() {
         final api = HttpCloudApi(
           baseUrl: Uri.parse('https://worker.example.invalid'),
           sessions: sessions,
-          client: ScriptedHttpClient(
-            (method, uri) => (status: status, body: body),
-          ),
+          client: ScriptedHttpClient((method, uri) {
+            if (uri.path == '/v1/library' && libraryBody != null) {
+              return (status: 200, body: libraryBody);
+            }
+            return (status: status, body: body);
+          }),
         );
         addTearDown(api.close);
         return api;
@@ -268,7 +276,7 @@ void main() {
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
-            CloudErrorKind.notFound,
+            CloudErrorKind.libraryMissing,
           ),
         ),
       );
@@ -280,7 +288,7 @@ void main() {
           isA<CloudApiException>().having(
             (e) => e.kind,
             'kind',
-            CloudErrorKind.notFound,
+            CloudErrorKind.libraryMissing,
           ),
         ),
       );
@@ -288,6 +296,7 @@ void main() {
       final wrongLibrary = apiFor(
         409,
         '{"error":"library","message":"Wrong library"}',
+        libraryBody: '{"libraryId":"replacement-library","state":"ready","createdAt":"2026-01-01T00:00:00Z","seq":1,"counts":{"notes":0,"folders":0,"blobs":0},"uploaderDeviceId":"owner"}',
       );
       await expectLater(
         wrongLibrary.push('library-id', 'batch-id', const []),
@@ -308,8 +317,12 @@ void main() {
         uploadingLibrary.push('library-id', 'batch-id', const []),
         throwsA(
           isA<CloudApiException>()
-              .having((e) => e.kind, 'kind', CloudErrorKind.server)
-              .having((e) => e.message, 'message', contains('uploading')),
+              .having((e) => e.kind, 'kind', CloudErrorKind.libraryUploading)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('being re-uploaded by another device'),
+              ),
         ),
       );
 

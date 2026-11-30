@@ -16,16 +16,20 @@ void main() {
     WidgetTester tester,
     AppServices services, {
     double width = 412,
+    double textScale = 1,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = Size(width, 850);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
-      AppScope(
-        services: services,
-        child: MaterialApp(
-          theme: buildTheme(services.settings),
-          home: const CloudScreen(),
+      MediaQuery(
+        data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+        child: AppScope(
+          services: services,
+          child: MaterialApp(
+            theme: buildTheme(services.settings),
+            home: const CloudScreen(),
+          ),
         ),
       ),
     );
@@ -72,6 +76,31 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     expect((services.cloud! as FakeCloudService).uploads, 1);
   });
+
+  testWidgets(
+    'uploading-by-another-device status is visible on phone and desktop',
+    (tester) async {
+      const message =
+          'Cloud library is being re-uploaded by another device. Sync will retry automatically.';
+      for (final theme in AppTheme.values) {
+        for (final width in [412.0, 1280.0]) {
+          final services = servicesWithCloud(phase: CloudPhase.uploading);
+          addTearDown(services.close);
+          services.settings.theme = theme;
+          (services.cloud! as FakeCloudService).testStatus = const CloudStatus(
+            phase: CloudPhase.uploading,
+            lastError: message,
+            needsAttention: true,
+          );
+
+          await pump(tester, services, width: width, textScale: 1.4);
+
+          expect(find.text(message), findsOneWidget, reason: '$theme $width');
+          expect(tester.takeException(), isNull, reason: '$theme $width');
+        }
+      }
+    },
+  );
 
   testWidgets('missing library offers a confirmed re-upload', (tester) async {
     final services = servicesWithCloud(phase: CloudPhase.libraryMissing);

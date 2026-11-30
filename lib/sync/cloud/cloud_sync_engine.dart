@@ -113,7 +113,7 @@ class CloudSyncEngine {
     final library = libraryId;
     if (library == null) {
       throw const CloudApiException(
-        CloudErrorKind.notFound,
+        CloudErrorKind.libraryMissing,
         'No cloud library is linked.',
       );
     }
@@ -260,8 +260,13 @@ class CloudSyncEngine {
       }
       final page = await api.changes(library, cursor);
       _checkActive();
-      if (page.libraryId != library ||
-          page.next < cursor ||
+      if (page.libraryId != library) {
+        throw const CloudApiException(
+          CloudErrorKind.libraryMismatch,
+          'The linked cloud library has changed.',
+        );
+      }
+      if (page.next < cursor ||
           page.rows.length > 100 ||
           page.head < cursor ||
           page.head < page.next) {
@@ -430,6 +435,12 @@ class CloudSyncEngine {
     }
     final head = await api.head();
     _checkActive();
+    if (head['libraryId'] == null) {
+      throw const CloudApiException(
+        CloudErrorKind.libraryMissing,
+        'The linked cloud library is missing.',
+      );
+    }
     if (head['libraryId'] != library) {
       throw const CloudApiException(
         CloudErrorKind.libraryMismatch,

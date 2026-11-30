@@ -12,6 +12,7 @@ import 'package:notes/sync/cloud/record_digest.dart';
 
 import '../../support/fake_cloud_server.dart';
 import 'matrix2_support.dart';
+import 'fake_http_client.dart';
 
 void main() {
   test(
@@ -54,6 +55,99 @@ void main() {
     },
   );
 
+  test('a null changes library ID persists the missing state', () async {
+    final db = matrixDb();
+    addTearDown(db.close);
+    final repo = NoteRepository(db);
+    db.transaction(() {
+      db.setMeta('cloud.library_id', matrixLibraryId);
+      db.setMeta('cloud.enabled', 'on');
+      db.setMeta('cloud.phase', 'ready');
+    });
+    final api = HttpCloudApi(
+      baseUrl: Uri.parse('https://worker.example.invalid'),
+      sessions: matrixSessions(),
+      client: ScriptedHttpClient(
+        (_, uri) => uri.path == '/v1/changes'
+            ? (
+                status: 200,
+                body: '{"libraryId":null,"rows":[],"next":0,"more":false,"head":0}',
+              )
+            : (status: 500, body: '{"error":"unexpected"}'),
+      ),
+    );
+    addTearDown(api.close);
+    final dir = await matrixTempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final service = matrixService(
+      repo: repo,
+      api: api,
+      sessions: matrixSessions(),
+      dataDir: dir.path,
+    );
+    addTearDown(service.dispose);
+
+    await service.start();
+
+    expect(service.status.phase, CloudPhase.libraryMissing);
+    expect(service.needsRelink, isFalse);
+    expect(db.getMeta('cloud.library_missing'), 'on');
+    expect(db.getMeta('cloud.library_mismatch'), 'off');
+  });
+
+  test('push Wrong library with no current row persists missing, not mismatch', () async {
+    final db = matrixDb();
+    addTearDown(db.close);
+    final repo = NoteRepository(db);
+    repo.createNote(title: 'synthetic pending row', id: matrixId1);
+    db.transaction(() {
+      db.setMeta('cloud.library_id', matrixLibraryId);
+      db.setMeta('cloud.enabled', 'on');
+      db.setMeta('cloud.phase', 'ready');
+    });
+    final api = HttpCloudApi(
+      baseUrl: Uri.parse('https://worker.example.invalid'),
+      sessions: matrixSessions(),
+      client: ScriptedHttpClient((_, uri) {
+        if (uri.path == '/v1/changes') {
+          return (
+            status: 200,
+            body:
+                '{"libraryId":"$matrixLibraryId","rows":[],"next":0,"more":false,"head":0}',
+          );
+        }
+        if (uri.path == '/v1/push') {
+          return (
+            status: 409,
+            body: '{"error":"library","message":"Wrong library"}',
+          );
+        }
+        return (
+          status: 404,
+          body: '{"error":"library","message":"No library"}',
+        );
+      }),
+    );
+    addTearDown(api.close);
+    final dir = await matrixTempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final service = matrixService(
+      repo: repo,
+      api: api,
+      sessions: matrixSessions(),
+      dataDir: dir.path,
+    );
+    addTearDown(service.dispose);
+
+    await service.start();
+
+    expect(service.status.phase, CloudPhase.libraryMissing);
+    expect(service.needsRelink, isFalse);
+    expect(db.getMeta('cloud.library_missing'), 'on');
+    expect(db.getMeta('cloud.library_mismatch'), 'off');
+    expect(repo.getNote(matrixId1), isNotNull);
+  });
+
   test('upload lookup 404 requires explicit re-upload before init', () async {
     final db = matrixDb();
     addTearDown(db.close);
@@ -83,7 +177,7 @@ void main() {
         isA<CloudApiException>().having(
           (error) => error.kind,
           'kind',
-          CloudErrorKind.notFound,
+          CloudErrorKind.libraryMissing,
         ),
       ),
     );
@@ -177,7 +271,7 @@ void main() {
     expect(repo.getNote(matrixId2)?.title, 'pending edit stays local');
   });
 
-  test('sign-out clears the sticky cloud library mismatch marker', () async {
+  test('sign-out clears both sticky library markers', () async {
     final db = matrixDb();
     addTearDown(db.close);
     final repo = NoteRepository(db);
@@ -185,6 +279,7 @@ void main() {
     db.transaction(() {
       db.setMeta('cloud.library_id', server.libraryId);
       db.setMeta('cloud.library_mismatch', 'on');
+      db.setMeta('cloud.library_missing', 'on');
       db.setMeta('cloud.enabled', 'on');
     });
     final dir = await matrixTempDir();
@@ -200,7 +295,9 @@ void main() {
     await service.signOut();
 
     expect(db.getMeta('cloud.library_mismatch'), 'off');
+    expect(db.getMeta('cloud.library_missing'), 'off');
     expect(service.needsRelink, isFalse);
+    expect(service.libraryMissing, isFalse);
     expect(db.getMeta('cloud.library_id'), server.libraryId);
   });
 
@@ -213,8 +310,8 @@ void main() {
       repo.createNote(title: 'synthetic retry row', id: matrixId1);
       final server = FakeCloudServer()
         ..pushFault = (_) => const CloudApiException(
-          CloudErrorKind.server,
-          'Cloud library is uploading.',
+          CloudErrorKind.libraryUploading,
+          'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
         );
       db.transaction(() {
         db.setMeta('cloud.library_id', server.libraryId);
@@ -236,7 +333,10 @@ void main() {
       expect(service.needsRelink, isFalse);
       expect(db.getMeta('cloud.library_mismatch'), isNot('on'));
       expect(service.status.needsAttention, isTrue);
-      expect(service.status.lastError, contains('uploading'));
+      expect(
+        service.status.lastError,
+        contains('being re-uploaded by another device'),
+      );
 
       await service.start();
 
@@ -244,6 +344,135 @@ void main() {
       expect(service.needsRelink, isFalse);
     },
   );
+
+  test('an active uploader during resume stays uploading with visible backoff status', () async {
+    final db = matrixDb();
+    addTearDown(db.close);
+    final repo = NoteRepository(db);
+    repo.createNote(title: 'synthetic local note', id: matrixId1);
+    final server = FakeCloudServer()
+      ..state = 'uploading'
+      ..uploaderDeviceId = 'active-device'
+      ..activeDeviceIds.add('active-device');
+    db.transaction(() {
+      db.setMeta('cloud.library_id', server.libraryId);
+      db.setMeta('cloud.enabled', 'on');
+      db.setMeta('cloud.phase', 'uploading');
+      db.setMeta('cloud.upload_previous_phase', 'ready');
+    });
+    final dir = await matrixTempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final service = matrixService(
+      repo: repo,
+      api: server,
+      sessions: matrixSessions(),
+      dataDir: dir.path,
+    );
+    addTearDown(service.dispose);
+
+    await service.start();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final requestCountAfterFailure = server.requestCount;
+
+    expect(server.recoveryCalls, hasLength(1));
+    expect(service.status.phase, CloudPhase.uploading);
+    expect(
+      service.status.lastError,
+      contains('being re-uploaded by another device'),
+    );
+    expect(service.needsRelink, isFalse);
+    expect(db.getMeta('cloud.library_mismatch'), isNot('on'));
+
+    await service.start();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    expect(server.requestCount, requestCountAfterFailure);
+    expect(server.recoveryCalls, hasLength(1));
+  });
+
+  test('relink keeps a pending base so concurrent remote edits merge without a copy', () async {
+    final db = matrixDb();
+    final peerDb = matrixDb();
+    addTearDown(db.close);
+    addTearDown(peerDb.close);
+    final repo = NoteRepository(db);
+    final peer = NoteRepository(peerDb);
+    const baseBody = 'one\ntwo\n';
+    final baseDelta = jsonEncode([
+      {'insert': baseBody},
+    ]);
+    final server = FakeCloudServer();
+    final oldLibraryId = server.libraryId;
+    db.transaction(() {
+      db.setMeta('cloud.library_id', oldLibraryId);
+      db.setMeta('cloud.enabled', 'on');
+      db.setMeta('cloud.phase', 'ready');
+    });
+    peerDb.transaction(() => peerDb.setMeta('cloud.library_id', oldLibraryId));
+    repo.createNote(id: matrixId1, title: 'base title', body: baseDelta);
+    await CloudSyncEngine(repo, server).sync();
+    await CloudSyncEngine(peer, server).sync();
+
+    final localBase = repo.getNote(matrixId1)!;
+    repo.saveContent(
+      matrixId1,
+      title: 'base title',
+      body: jsonEncode([
+        {'insert': 'A\ntwo\n'},
+      ]),
+      base: localBase.contentVv,
+    );
+    final peerBase = peer.getNote(matrixId1)!;
+    final replacementBody = jsonEncode([
+      {'insert': 'one\nB\n'},
+    ]);
+    final dir = await matrixTempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final service = matrixService(
+      repo: repo,
+      api: server,
+      sessions: matrixSessions(),
+      dataDir: dir.path,
+    );
+    addTearDown(service.dispose);
+
+    server.libraryId = 'replacement-library';
+    peerDb.transaction(() {
+      peerDb.setMeta('cloud.library_id', server.libraryId);
+    });
+    final report = await service.inspectForRelink();
+    expect(report.compatible, isTrue);
+    expect(report.pendingEdits, 1);
+
+    server.beforeNextChanges = () async {
+      final retained = db.select(
+        "SELECT rev,digest,base_title,base_body FROM cloud_notes WHERE kind='note' AND id=?",
+        [matrixId1],
+      );
+      expect(retained, hasLength(1));
+      expect(retained.single['base_title'], 'base title');
+      expect(retained.single['base_body'], baseDelta);
+
+      peer.saveContent(
+        matrixId1,
+        title: 'base title',
+        body: replacementBody,
+        base: peerBase.contentVv,
+      );
+      await CloudSyncEngine(peer, server).sync();
+    };
+
+    await service.relink(report);
+
+    final merged = repo.getNote(matrixId1)!;
+    expect(merged.body, contains('A'));
+    expect(merged.body, contains('B'));
+    expect(
+      db.select('SELECT id FROM notes WHERE conflict_of IS NOT NULL'),
+      isEmpty,
+    );
+    expect(server.records['note:$matrixId1']?.row['body'], merged.body);
+  });
 
   test('re-link failure while resuming restores the saved phase', () async {
     final db = matrixDb();

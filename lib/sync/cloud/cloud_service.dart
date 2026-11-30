@@ -139,6 +139,7 @@ class _CloudRelinkInspection {
     required this.local,
     required this.remote,
     required this.exactRows,
+    required this.pendingRows,
     required this.pendingSeqs,
   });
   final CloudRelinkReport report;
@@ -146,6 +147,7 @@ class _CloudRelinkInspection {
   final Map<String, _CloudRelinkLocal> local;
   final Map<String, CloudManifestItem> remote;
   final Set<String> exactRows;
+  final Set<String> pendingRows;
   final Set<int> pendingSeqs;
 }
 
@@ -229,6 +231,40 @@ class CloudService extends ChangeNotifier {
       _libraryMismatch || repo.db.getMeta(_cloudLibraryMismatchMeta) == 'on';
   bool get libraryMissing =>
       _libraryMissing || repo.db.getMeta(_cloudLibraryMissingMeta) == 'on';
+  bool get _uploadRecoveryPending =>
+      repo.db.getMeta('cloud.phase') == 'uploading' && _signedIn;
+
+  void _recordLibraryMissing({bool linked = true}) {
+    _libraryMissing = linked;
+    _libraryMismatch = false;
+    _lastError = linked
+        ? 'The linked cloud library is missing.'
+        : 'No cloud library is available to resume.';
+    _needsAttention = linked;
+    _retryAt = null;
+    _retry?.cancel();
+    _retry = null;
+    repo.db.transaction(() {
+      repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
+      repo.db.setMeta(_cloudLibraryMissingMeta, linked ? 'on' : 'off');
+    });
+  }
+
+  void _recordLibraryMismatch() {
+    _libraryMismatch = true;
+    _libraryMissing = false;
+    _lastError =
+        'The linked cloud library has changed. Re-link before syncing.';
+    _needsAttention = true;
+    _retryAt = null;
+    _retry?.cancel();
+    _retry = null;
+    repo.db.transaction(() {
+      repo.db.setMeta(_cloudLibraryMismatchMeta, 'on');
+      repo.db.setMeta(_cloudLibraryMissingMeta, 'off');
+    });
+  }
+
   bool get active =>
       !unavailable &&
       _signedIn &&
@@ -359,9 +395,11 @@ class CloudService extends ChangeNotifier {
       repo.db.setMeta('cloud.phase', 'signedOut');
       repo.db.setMeta('cloud.enabled', 'off');
       repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
+      repo.db.setMeta(_cloudLibraryMissingMeta, 'off');
     });
     _enabled = false;
     _libraryMismatch = false;
+    _libraryMissing = false;
     notifyListeners();
   }
 
@@ -726,24 +764,18 @@ class CloudService extends ChangeNotifier {
           'You are signed out of cloud sync.',
         );
       }
+      _signedIn = true;
       final linkedLibraryId = repo.db.getMeta('cloud.library_id');
       CloudLibraryInfo? existing;
       if (linkedLibraryId != null) {
         try {
           existing = await api.library();
         } on CloudApiException catch (e) {
-          if (e.kind != CloudErrorKind.notFound) rethrow;
-          repo.db.transaction(() {
-            _libraryMissing = true;
-            _libraryMismatch = false;
-            _lastError = 'The linked cloud library is missing.';
-            _needsAttention = true;
-            repo.db.setMeta(_cloudLibraryMissingMeta, 'on');
-            repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
-          });
+          if (e.kind != CloudErrorKind.libraryMissing) rethrow;
+          _recordLibraryMissing();
           if (!reuploadMissingLibrary) {
             throw const CloudApiException(
-              CloudErrorKind.notFound,
+              CloudErrorKind.libraryMissing,
               'The linked cloud library is missing. Confirm a re-upload to create a new one.',
             );
           }
@@ -994,8 +1026,12 @@ class CloudService extends ChangeNotifier {
       repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
       await start();
     } catch (e) {
-      if (e is CloudApiException && e.retryAfter != null) {
-        _retryAt = clock().add(e.retryAfter!);
+      if (e is CloudApiException) {
+        if (e.kind == CloudErrorKind.libraryMissing) {
+          _recordLibraryMissing();
+        } else if (e.kind == CloudErrorKind.libraryMismatch) {
+          _recordLibraryMismatch();
+        }
       }
       _lastError = e is CloudBackupException
           ? e.message
@@ -1010,6 +1046,14 @@ class CloudService extends ChangeNotifier {
           () => _restoreUploadPhaseInTransaction(previousPhase),
         );
         await stop();
+      } else if (_libraryMismatch) {
+        repo.db.transaction(
+          () => _restoreUploadPhaseInTransaction(previousPhase),
+        );
+        await stop();
+      } else if (e is CloudApiException &&
+          (e.kind == CloudErrorKind.libraryUploading || e.retryAfter != null)) {
+        _scheduleRetry(e.retryAfter);
       }
       rethrow;
     } finally {
@@ -1192,6 +1236,7 @@ class CloudService extends ChangeNotifier {
         ),
     };
     final exactRows = <String>{};
+    final pendingRows = <String>{};
     final pendingSeqs = <int>{};
     var matching = 0, pending = 0, localOnly = 0, unresolved = 0;
     for (final entry in local.entries) {
@@ -1211,6 +1256,7 @@ class CloudService extends ChangeNotifier {
           base.rev == cloud.rev &&
           base.digest == cloud.digest) {
         pending++;
+        pendingRows.add(entry.key);
         pendingSeqs.add(entry.value.seq);
       } else {
         unresolved++;
@@ -1276,6 +1322,7 @@ class CloudService extends ChangeNotifier {
       local: local,
       remote: remote,
       exactRows: exactRows,
+      pendingRows: pendingRows,
       pendingSeqs: pendingSeqs,
     );
   }
@@ -1320,7 +1367,19 @@ class CloudService extends ChangeNotifier {
         ? earliestPending - 1
         : pushSeq;
     repo.db.transaction(() {
-      repo.db.execute('DELETE FROM cloud_notes');
+      final retainedBases = {
+        ...inspection.exactRows,
+        ...inspection.pendingRows,
+      };
+      for (final row in repo.db.select('SELECT kind,id FROM cloud_notes')) {
+        final key = '${row['kind']}:${row['id']}';
+        if (!retainedBases.contains(key)) {
+          repo.db.execute('DELETE FROM cloud_notes WHERE kind=? AND id=?', [
+            row['kind'],
+            row['id'],
+          ]);
+        }
+      }
       for (final key in inspection.exactRows) {
         final local = inspection.local[key]!;
         final remote = inspection.remote[key]!;
@@ -1495,14 +1554,10 @@ class CloudService extends ChangeNotifier {
         _lastError = 'You are signed out of cloud sync. Sign in again.';
         _needsAttention = true;
       } else if (e.kind == CloudErrorKind.libraryMismatch) {
-        _libraryMismatch = true;
-        _lastError =
-            'The linked cloud library has changed. Re-link before syncing.';
-        _needsAttention = true;
-        _retryAt = null;
-        repo.db.transaction(
-          () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
-        );
+        _recordLibraryMismatch();
+        await stop();
+      } else if (e.kind == CloudErrorKind.libraryMissing) {
+        _recordLibraryMissing();
         await stop();
       } else {
         _lastError = e.message;
@@ -1585,14 +1640,14 @@ class CloudService extends ChangeNotifier {
     if (retryAt != null && clock().isBefore(retryAt)) return;
     try {
       final h = await api.head();
+      if (h['libraryId'] == null) {
+        _recordLibraryMissing();
+        await stop();
+        notifyListeners();
+        return;
+      }
       if (h['libraryId'] != repo.db.getMeta('cloud.library_id')) {
-        _libraryMismatch = true;
-        _lastError = 'The linked cloud library has changed.';
-        _needsAttention = true;
-        _retryAt = null;
-        repo.db.transaction(
-          () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
-        );
+        _recordLibraryMismatch();
         await stop();
         notifyListeners();
         return;
@@ -1605,6 +1660,12 @@ class CloudService extends ChangeNotifier {
           // the gate for automatic network attempts.
           _failures > 0) {
         await _runSync();
+      }
+    } on CloudApiException catch (error) {
+      if (error.kind == CloudErrorKind.libraryMissing) {
+        _recordLibraryMissing();
+        await stop();
+        notifyListeners();
       }
     } on Object {
       // Poll failures are retried on the next interval.
@@ -1643,7 +1704,8 @@ class CloudService extends ChangeNotifier {
   }
 
   void _scheduleRetry([Duration? serverDelay]) {
-    if (!_running) return;
+    if (!_running && !_uploadRecoveryPending) return;
+    if (_retryAt != null && clock().isBefore(_retryAt!)) return;
     const backoff = [
       Duration(seconds: 30),
       Duration(minutes: 2),
@@ -1684,7 +1746,7 @@ class CloudService extends ChangeNotifier {
   }
 
   void _scheduleRetryTimer() {
-    if (!_running || _retryAt == null) return;
+    if ((!_running && !_uploadRecoveryPending) || _retryAt == null) return;
     _retry?.cancel();
     final remaining = _retryAt!.difference(clock());
     _retry = timerFactory(remaining.isNegative ? Duration.zero : remaining, () {
@@ -1695,7 +1757,11 @@ class CloudService extends ChangeNotifier {
         return;
       }
       _retryAt = null;
-      unawaited(_runSync());
+      if (_uploadRecoveryPending) {
+        unawaited(_resumeUpload());
+      } else {
+        unawaited(_runSync());
+      }
     });
   }
 
@@ -1711,19 +1777,9 @@ class CloudService extends ChangeNotifier {
       try {
         library = await api.library();
       } on CloudApiException catch (e) {
-        if (e.kind != CloudErrorKind.notFound) rethrow;
-        _libraryMismatch = false;
-        _libraryMissing = linkedLibraryId != null;
-        _lastError = linkedLibraryId != null
-            ? 'The linked cloud library is missing.'
-            : 'No cloud library is available to resume.';
-        _needsAttention = linkedLibraryId != null;
+        if (e.kind != CloudErrorKind.libraryMissing) rethrow;
+        _recordLibraryMissing(linked: linkedLibraryId != null);
         repo.db.transaction(() {
-          repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
-          repo.db.setMeta(
-            _cloudLibraryMissingMeta,
-            linkedLibraryId == null ? 'off' : 'on',
-          );
           _restoreUploadPhaseInTransaction(previousPhase);
         });
         await stop();
@@ -1731,14 +1787,9 @@ class CloudService extends ChangeNotifier {
         return;
       }
       if (linkedLibraryId != null && linkedLibraryId != library.libraryId) {
-        _libraryMismatch = true;
-        _libraryMissing = false;
-        _lastError = 'The linked cloud library has changed.';
-        _needsAttention = true;
+        _recordLibraryMismatch();
         repo.db.transaction(() {
           _restoreUploadPhaseInTransaction(previousPhase);
-          repo.db.setMeta(_cloudLibraryMismatchMeta, 'on');
-          repo.db.setMeta(_cloudLibraryMissingMeta, 'off');
         });
         await stop();
         notifyListeners();
@@ -1751,9 +1802,6 @@ class CloudService extends ChangeNotifier {
         repo.db.transaction(() => _restoreUploadPhaseInTransaction('signedIn'));
         notifyListeners();
         return;
-      }
-      if (library.uploaderDeviceId != session.deviceId) {
-        throw StateError('This device cannot resume the library upload.');
       }
       if (library.state == 'ready') {
         repo.db.transaction(() {
@@ -1772,9 +1820,35 @@ class CloudService extends ChangeNotifier {
         return;
       }
       await uploadLibrary(await createVerifiedBackup());
+    } on CloudApiException catch (error) {
+      if (error.kind == CloudErrorKind.libraryMissing) {
+        _recordLibraryMissing(
+          linked: repo.db.getMeta('cloud.library_id') != null,
+        );
+        repo.db.transaction(
+          () => _restoreUploadPhaseInTransaction(previousPhase),
+        );
+        await stop();
+      } else if (error.kind == CloudErrorKind.libraryMismatch) {
+        _recordLibraryMismatch();
+        repo.db.transaction(
+          () => _restoreUploadPhaseInTransaction(previousPhase),
+        );
+        await stop();
+      } else {
+        _lastError = error.message;
+        _needsAttention = true;
+        if (error.kind == CloudErrorKind.libraryUploading ||
+            error.retryAfter != null) {
+          _scheduleRetry(error.retryAfter);
+        }
+      }
+      _needsAttention = true;
+      notifyListeners();
     } on Object {
       _lastError = 'The interrupted upload could not resume.';
       _needsAttention = true;
+      _scheduleRetry();
       notifyListeners();
     }
   }

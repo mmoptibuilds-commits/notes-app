@@ -260,7 +260,24 @@ measured monthly total.
   `cloud-session.json` file. Treat it as a credential and use only the test
   Worker; do not commit it.
 
+Sign-out clears both persistent library-state markers,
+`cloud.library_mismatch` and `cloud.library_missing`. It keeps the saved library
+ID and local notes. The next signed-in sync classifies the current Worker
+response again; clearing a marker never creates or links a replacement library.
+
 ### 5.2 Sync cycle (`CloudSyncEngine`)
+
+`HttpCloudApi` uses one library-response classifier for pull, push, blob
+transfer, library lookup, initialization, upload recovery and ready marking.
+`No library` 404s and successful responses with a null `libraryId` mean the
+linked library is missing. The Worker's ambiguous push `Wrong library` response
+and the recovery/ready `409` responses are checked against the current library
+so a missing row becomes missing, a different ID becomes a mismatch, and an
+upload still owned by another device stays retryable as uploading. Push row
+conflicts remain genuine conflicts. The blob-download `Blob not found` response
+remains an unavailable attachment, and does not mark the library missing.
+Uploading errors retry with backoff and show that another device is re-uploading
+the library; they never trigger an automatic re-link.
 
 1. Pull: `GET /changes?since=pull_seq` page by page. Each page is applied in one
    transaction together with the cursor, `cloud_notes` updates and the local clock
@@ -355,8 +372,8 @@ state are per device.
   the transfer before storing the library ID locally. The route changes only
   the uploader; records, blobs, sequence and cached head remain intact. An
   existing saved library ID must match the uploading target; otherwise the
-  upload is refused and the saved link is preserved. If `GET /v1/library`
-  returns 404 for a saved link, automatic resume stops and surfaces a distinct
+  upload is refused and the saved link is preserved. If any classified Worker
+  response shows that a saved library is absent, automatic resume stops and surfaces a distinct
   missing-library state. It does not initialize a replacement. After a verified
   backup, the user can explicitly confirm re-upload; then a new library ID,
   cleared `cloud_notes`, and reset `pull_seq`/`push_seq` are committed together.
@@ -384,8 +401,10 @@ counts and must confirm. Confirmation repeats the check, then atomically changes
 the library ID and pull cursor, stores bases for exact rows, and preserves the
 push watermark or rewinds it to include verified pending rows. Local pending
 edits are then pushed by normal sync. Confirmation also compares the report's
-row counts with the fresh inspection and removes old `cloud_notes` bases before
-writing the exact rows for the new library. Any unresolved row, unavailable
+row counts with the fresh inspection, writes exact-row bases for the new library,
+keeps the verified common bases for pending edits, and deletes other old bases.
+Keeping those pending bases lets a later pull merge a concurrent remote edit
+against the verified common ancestor. Any unresolved row, unavailable
 attachment, changed report counts, library change during the check, or local
 edit during the check blocks re-linking without changing the local library. A
 Retry-After deadline blocks both the inspection and confirmation requests until

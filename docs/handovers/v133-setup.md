@@ -217,10 +217,83 @@ No files were staged or committed. Manual narrow/wide, theme, keyboard and
 accessibility review remains unverified. The coordinator owns staging,
 committing, and arranging review of the committed candidate.
 
+## Fix round 4
+
+- Task: resolve independent review findings N1, N2, N3, N4 and N6 against the
+  round 3 candidate. Build one Worker-response classifier and use it across
+  pull, push, blob upload/download, library, init, ready and upload recovery.
+- Owner: sole writer of this worktree.
+- Branch/worktree: `codex/v133-setup`,
+  `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`.
+- Base SHA and `HEAD` before edits: `1fbc9420aab1a70411bfa15b9d80f86cdf3474e7`.
+- Candidate commit SHA: none; no Git metadata writes were made.
+- Changed files: `lib/sync/cloud/cloud_api.dart`,
+  `lib/sync/cloud/cloud_service.dart`,
+  `lib/sync/cloud/cloud_sync_engine.dart`, `lib/ui/sync/cloud_screen.dart`,
+  `test/support/fake_cloud_server.dart`,
+  `test/sync/cloud/cloud_sync_engine_test.dart`,
+  `test/sync/cloud/fake_cloud_server_test.dart`,
+  `test/sync/cloud/http_cloud_api_test.dart`,
+  `test/sync/cloud/library_response_classification_test.dart`,
+  `test/sync/cloud/matrix_join_test.dart`,
+  `test/ui/sync/cloud_screen_test.dart`, `test/ui/sync/support.dart`,
+  `docs/CLOUD_SYNC.md`, `docs/ARCHITECTURE.md`, and this handover.
+  `server/sync/src/worker.ts` and `server/sync/migrations/0001_initial.sql`
+  were read only; neither was changed.
+
+### Worker response classification
+
+Worker and migration responses were checked directly. The shared classifier
+runs for every JSON request and receives the route, status, response body and,
+where relevant, the expected library ID. Ambiguous state errors are resolved
+with a fresh `GET /v1/library` before the client chooses a durable state.
+
+| Worker response and call site | Classification | Regression coverage |
+|---|---|---|
+| `GET /v1/head` returns 200 with `libraryId: null`; `GET /v1/changes` returns 200 with `libraryId: null` | Missing | Head/changes cases in `library_response_classification_test.dart`; sync-engine null-ID case in `cloud_sync_engine_test.dart` |
+| `GET /v1/changes` returns a different non-null `libraryId` than requested | Wrong library | Changes mismatch case in `library_response_classification_test.dart` |
+| `GET /v1/library` or `PUT /v1/blobs/{hash}` returns 404 `{error: "library", message: "No library"}` | Missing | Library and blob PUT cases in `library_response_classification_test.dart`; engine bubbling case in `cloud_sync_engine_test.dart` |
+| `POST /v1/push` returns 409 `{error: "library", message: "Wrong library"}` | Resolve current library: absent means missing; different ID means wrong library; same ID uploading under another device means uploading; otherwise wrong library | Push absent/different-ID cases in `library_response_classification_test.dart`; service missing-state case in `matrix_join_test.dart` |
+| `POST /v1/library/init` returns 409 `exists` with no current library, an uploading library, or a ready library | Missing, uploading, or genuine conflict respectively | Three init cases in `library_response_classification_test.dart` |
+| `POST /v1/push` returns 409 `Library is uploading`; `PUT /v1/blobs/{hash}` returns 409 `Only the uploader can upload during initialization` | Uploading (transient) | Push and blob PUT cases in `library_response_classification_test.dart`; fake server and service retry cases |
+| `POST /v1/library/recover-upload` returns 409 `Upload recovery unavailable`; `POST /v1/library/ready` returns 409 `Library unavailable` | Resolve current library: absent means missing; different ID means wrong library; same ID uploading under another device means uploading; otherwise genuine conflict | Recover-upload and ready cases in `library_response_classification_test.dart`; active-uploader resume case in `matrix_join_test.dart` |
+| `POST /v1/push` returns 409 `{error: "conflict", conflicts: [...]}` | Genuine conflict | Push conflict case in `library_response_classification_test.dart` |
+| `GET /v1/blobs/{hash}` returns 404 `Blob not found` | Other (`notFound`); the Worker does not distinguish a missing blob from an absent library on this route | Blob GET case in `library_response_classification_test.dart`; existing engine behavior retains the unavailable attachment |
+| Any response without one of the signals above | Other; existing HTTP error handling applies | Existing HTTP API and engine suites |
+
+### Findings and fixes
+
+| Finding | Fix | Regression evidence |
+|---|---|---|
+| N1: an absent linked library could become malformed pull state or sticky mismatch | Classify null head/change IDs, exact `No library` responses and an absent library found after `Wrong library` as missing. Missing state is persisted and stops automatic sync without invoking init. | Endpoint matrix and sync-engine missing-library tests; service test confirms no automatic init or mismatch marker. |
+| N2: relink discarded the base for a pending local edit | The relink transaction deletes only bases outside `exactRows ∪ pendingRows`, then refreshes bases for exact rows. Pending rows retain their three-way merge base. | `relink keeps a pending base so concurrent remote edits merge without a copy` in `matrix_join_test.dart`. |
+| N3: non-push library 409s were misclassified | Resolve `Upload recovery unavailable` and `Library unavailable` against the current library; classify uploader-only blob writes as uploading. Real conflicts remain conflicts and blob download `Blob not found` remains `notFound`. | Recovery, ready, blob PUT, genuine conflict and blob GET cases in `library_response_classification_test.dart`. |
+| N4: another device's active upload was not visible or retried | Preserve the interrupted upload phase, keep `libraryUploading` retryable with backoff even when regular sync is stopped, show the re-upload status, and do not set relink/missing markers. | Active-uploader resume/backoff case in `matrix_join_test.dart`; phone/desktop status case in `cloud_screen_test.dart`; fake HTTP/API cases. |
+| N6: sign-out cleared mismatch but retained missing state | Sign-out clears both persistent markers and both in-memory flags. Updated `CLOUD_SYNC.md` and `ARCHITECTURE.md`. | Sign-out test checks both markers in `matrix_join_test.dart`. |
+
+### Fix round 4 verification
+
+The installed SDK cache is read-only, so commands used `/tmp/notes-flutter-sdk`
+with the installed Flutter path also available on `PATH`. Tests used synthetic
+data and loopback/scripted HTTP only; no live Worker was used.
+
+| Check | Result |
+|---|---|
+| Focused cloud and UI files | Passed: 127 tests across `cloud_service_test.dart`, `matrix_join_test.dart`, `http_cloud_api_test.dart`, `cloud_sync_engine_test.dart`, `library_response_classification_test.dart` and `cloud_screen_test.dart`. |
+| Full `flutter test --no-pub` | Run once: 1,838 passed, 7 skipped, 1 failed. The failure was the stale `fake_cloud_server_test.dart` expectation that a non-uploader push during upload was a generic conflict. Updated the expected kind to `libraryUploading`; the affected file then passed 5/5. The full suite was not run again. |
+| `dart format lib test tool` | Passed: 256 files checked, 10 changed. |
+| `flutter analyze --no-pub` | Passed: `No issues found!`. |
+| `git diff --check` | Passed after handover update. |
+
+The seven full-suite skips include checks requiring a release build output or
+an explicitly configured test Worker. The focused UI tests cover phone and
+desktop layouts, themes and larger text. Manual keyboard and accessibility
+review remains unverified. No files were staged or committed.
+
 ## Risks and next steps
 
-- The full suite passed; manual narrow/wide, theme, keyboard and accessibility
-  review remains unverified as noted above.
+- The one full-suite failure was fixed and its test file passed; the full suite
+  was not rerun. Manual keyboard and accessibility review remains unverified.
 - Review the full diff, then stage and commit it from the coordinator's workflow
   and have an independent reviewer inspect that exact commit.
 - If UI review is available, verify relink counts and confirmation at phone and

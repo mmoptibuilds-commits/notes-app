@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notes/app.dart';
 import 'package:notes/data/app_settings.dart';
@@ -151,6 +152,34 @@ void main() {
     expect(s.settings.textScale, greaterThan(1.0));
   });
 
+  testWidgets('sort labels wrap at large text sizes on narrow Settings', (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 3;
+    addTearDown(tester.platformDispatcher.clearAllTestValues);
+    final s = await openSettings(tester, size: const Size(320, 2600));
+    s.settings.textScale = 1.4;
+    await tester.pumpAndSettle();
+
+    final picker = find.byTooltip('Sort by');
+    await tester.ensureVisible(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('Date created'));
+    await tester.pumpAndSettle();
+    expect(s.settings.sort, NoteSort.created);
+    final active = find.descendant(
+      of: picker,
+      matching: find.text('Date created'),
+    );
+    expect(
+      tester.renderObject<RenderParagraph>(active).didExceedMaxLines,
+      isFalse,
+    );
+  });
+
   testWidgets('library controls write layout, sort and preview lines', (
     tester,
   ) async {
@@ -165,9 +194,17 @@ void main() {
     await tester.tap(find.text('Title'));
     await tester.pumpAndSettle();
     expect(st.sort, NoteSort.title);
-    await tester.tap(find.text('Created'));
+    await tester.tap(find.text('Date created'));
     await tester.pumpAndSettle();
     expect(st.sort, NoteSort.created);
+    expect(find.text('Last edited'), findsOneWidget);
+    final selected = find.byWidgetPredicate(
+      (w) =>
+          w is Semantics &&
+          w.properties.label == 'Date created' &&
+          w.properties.selected == true,
+    );
+    expect(selected, findsOneWidget);
 
     final lines = find.byType(Slider).at(1);
     await tester.drag(lines, const Offset(-400, 0));

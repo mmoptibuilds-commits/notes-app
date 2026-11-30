@@ -29,6 +29,7 @@ import 'library_header.dart';
 import 'library_layout.dart';
 import 'move_dialog.dart';
 import 'note_card.dart';
+import 'note_sort_label.dart';
 
 /// The note open in the desktop editor pane. [token] makes every opening a
 /// fresh editor (two new notes in a row must not share a draft); [noteId]
@@ -50,19 +51,22 @@ class LibraryScreen extends StatefulWidget {
 
 class _LibraryScreenState extends State<LibraryScreen> {
   LibraryController? _ctl;
-  final _scroll = ScrollController();
-  final _offsets = <String, double>{};
+  final _scroll = ScrollController(keepScrollOffset: false);
+  // Keep independent offsets for each library view and its compact pane.
+  final _offsets = <(String, bool), double>{};
+  (String, bool)? _displayedView;
   final _searchCtl = TextEditingController();
   final _searchFocus = FocusNode(debugLabel: 'library search');
   final _rootFocus = FocusNode(debugLabel: 'library', skipTraversal: true);
   Timer? _debounce;
   bool _searchOpen = false;
-  String _lastKey = '';
-  String _lastQuery = '';
+  String _displayedQuery = '';
+  NoteSort? _displayedSort;
 
   // Desktop editor pane.
   _PaneTarget? _pane;
   EditorSession? _paneSession;
+  String? _paneReturnFocusId;
   int _paneSeq = 0;
   final _paneFocus = FocusNode(
     debugLabel: 'editor pane',
@@ -80,7 +84,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     if (_ctl == null) {
       final s = AppScope.of(context);
       _ctl = LibraryController(s.notes, s.settings)..addListener(_onCtl);
-      _lastKey = _ctl!.viewKey;
     }
     final route = ModalRoute.of(context);
     final covered = route != null && !route.isCurrent;
@@ -111,17 +114,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   // ---------------------------------------------------------------- state
 
   void _onCtl() {
-    final key = _c.viewKey;
-    if (key != _lastKey) {
-      if (_scroll.hasClients) _offsets[_lastKey] = _scroll.offset;
-      _lastKey = key;
-      _restoreOffset(_offsets[key] ?? 0);
-    } else if (_c.searching && _c.query != _lastQuery) {
-      _restoreOffset(0);
-    } else if (_scroll.hasClients) {
-      _holdOffset(_scroll.offset);
-    }
-    _lastQuery = _c.query;
+    if (_scroll.hasClients) _holdOffset();
     final open = _pane?.noteId;
     final record = open == null ? null : _repo.getRecord(open);
     if (open != null && (record == null || record.purged)) {
@@ -130,18 +123,29 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _paneSession?.discardPendingChanges();
       _pane = null;
       _paneSession = null;
+      _paneReturnFocusId = null;
     }
     if (mounted) setState(() {});
   }
 
   /// After a reload in the same view, a lazy sliver may lay out from scratch
-  /// and correct the offset to something earlier. Walk back to [keep] in
+  /// and correct the offset to something earlier. Walk back to it in
   /// viewport-sized steps unless the user has moved meanwhile.
-  void _holdOffset(double keep) {
+  void _holdOffset() {
+    final position = _scroll.position;
+    final keep = position.pixels;
+    final view = _displayedView;
+    final query = _displayedQuery;
     var tries = 0;
     void check() {
-      if (!mounted || !_scroll.hasClients) return;
-      final pos = _scroll.position;
+      if (!mounted ||
+          _displayedView != view ||
+          _displayedQuery != query ||
+          !_scroll.hasClients ||
+          _scroll.position != position) {
+        return;
+      }
+      final pos = position;
       if (pos.isScrollingNotifier.value || pos.pixels == keep) return;
       if (++tries > 40) return;
       final step = pos.viewportDimension * 0.8;
@@ -155,10 +159,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => check());
   }
 
-  /// Puts the scroll view back to [target] once the new content is laid out.
-  void _restoreOffset(double target) {
+  void _updateScrollView(bool compact) {
+    final view = (_c.viewKey, compact);
+    final query = _c.query;
+    final previous = _displayedView;
+    final changedView = view != previous;
+    final changedQuery = _c.searching && query != _displayedQuery;
+    if (changedView && previous != null && _scroll.hasClients) {
+      _offsets[previous] = _scroll.offset;
+    }
+    _displayedView = view;
+    _displayedQuery = query;
+    if (changedView || changedQuery) {
+      _restoreOffset(view, query, changedQuery ? 0 : _offsets[view] ?? 0);
+    }
+  }
+
+  /// The new view's lazy slivers may need a layout before the old offset fits.
+  void _restoreOffset((String, bool) view, String query, double target) {
     void jump() {
-      if (!mounted || !_scroll.hasClients) return;
+      if (!mounted ||
+          _displayedView != view ||
+          _displayedQuery != query ||
+          !_scroll.hasClients) {
+        return;
+      }
       final pos = _scroll.position;
       pos.jumpTo(target.clamp(0, pos.maxScrollExtent).toDouble());
     }
@@ -166,6 +191,41 @@ class _LibraryScreenState extends State<LibraryScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       jump();
       WidgetsBinding.instance.addPostFrameCallback((_) => jump());
+    });
+  }
+
+  String? _focusedNoteId(FocusNode? node) {
+    final context = node?.context;
+    return (context?.findAncestorWidgetOfExactType<NoteRow>()?.item ??
+            context?.findAncestorWidgetOfExactType<NoteCard>()?.item)
+        ?.note
+        .id;
+  }
+
+  void _restoreNoteFocus(String id, {required bool compact}) {
+    final view = (_c.viewKey, compact);
+    final query = _c.query;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _displayedView != view ||
+          _displayedQuery != query ||
+          !currentShortcutFocus(context).routeAccepts) {
+        return;
+      }
+      final primary = FocusManager.instance.primaryFocus;
+      // Respect any control that already took focus. Keep the viewport in
+      // place if the note is no longer built.
+      if (primary != null &&
+          primary != _rootFocus &&
+          primary != FocusScope.of(context)) {
+        return;
+      }
+      for (final node in _rootFocus.traversalDescendants) {
+        if (_focusedNoteId(node) == id) {
+          node.requestFocus();
+          return;
+        }
+      }
     });
   }
 
@@ -274,6 +334,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     if (noteId != null && _pane?.noteId == noteId) return;
+    if (_pane == null) {
+      final focused = _focusedNoteId(FocusManager.instance.primaryFocus);
+      _paneReturnFocusId = focused == noteId ? focused : null;
+    }
     // The old editor is disposed (and saves) when the pane is rebuilt; flush
     // now so the text is stored before anything else happens.
     _paneSession?.flush();
@@ -289,6 +353,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _paneSession = null;
     setState(() => _pane = null);
     _rootFocus.requestFocus();
+    if (_paneReturnFocusId case final id?) {
+      _restoreNoteFocus(id, compact: false);
+      _paneReturnFocusId = null;
+    }
   }
 
   void _reloadPane(String noteId) {
@@ -675,6 +743,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 setState(() {
                                   _pane = null;
                                   _paneSession = null;
+                                  _paneReturnFocusId = null;
                                 });
                               });
                             }
@@ -819,16 +888,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
             onNew: _newFolder,
             onFolderMenu: _folderMenu,
           ),
-        Expanded(
-          child: _buildNotes(
-            context,
-            width,
-            inset,
-            s,
-            desktop: desktop,
-            compact: compact,
-          ),
-        ),
+        Expanded(child: _buildNotes(context, width, inset, compact: compact)),
       ],
     );
   }
@@ -1030,26 +1090,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ? 'No unfiled notes yet.'
             : c.folderId != null
             ? 'No notes in this folder.'
-            : _desktop
-            ? 'No notes yet. Choose New note to write one.'
-            : 'No notes yet. Tap + to write one.',
+            : 'No notes yet.',
     };
-  }
-
-  String? _emptyHint(bool desktop) {
-    final c = _c;
-    if (c.scope == NoteScope.active && c.unfiled) {
-      return desktop ? 'Choose New note to write one.' : 'Tap + to write one.';
-    }
-    return null;
   }
 
   Widget _buildNotes(
     BuildContext context,
     double width,
-    double inset,
-    AppSettings s, {
-    bool desktop = false,
+    double inset, {
     bool compact = false,
   }) {
     final p = AppPalette.of(context);
@@ -1092,17 +1140,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
               onLongPress: _onLongPress,
               onMenu: _onMenu,
             );
-      return KeyedSubtree(key: ValueKey(id), child: child);
+      return KeyedSubtree(
+        key: ValueKey(id),
+        child: layout == LibraryLayout.list
+            ? Padding(padding: const EdgeInsets.only(bottom: 6), child: child)
+            : child,
+      );
     }
 
     SliverChildBuilderDelegate delegate(int start, int end) {
       return SliverChildBuilderDelegate(
-        (context, i) => layout == LibraryLayout.list
-            ? Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: itemFor(start + i),
-              )
-            : itemFor(start + i),
+        (context, i) => itemFor(start + i),
         childCount: end - start,
         findChildIndexCallback: (key) {
           final id = ((key as ValueKey).value) as String;
@@ -1196,12 +1244,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 13.5, color: p.textMuted),
                     ),
-                    if (_emptyHint(desktop) case final hint?) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        hint,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12.5, color: p.textFaint),
+                    if (c.searching || c.scope == NoteScope.active) ...[
+                      const SizedBox(height: 8),
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: touchButtonMinimumSize(context),
+                          visualDensity: touchVisualDensity(context),
+                        ),
+                        onPressed: c.searching ? _closeSearch : _newNote,
+                        child: Text(c.searching ? 'Clear search' : 'New note'),
                       ),
                     ],
                   ],
@@ -1224,6 +1275,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
     slivers.add(const SliverToBoxAdapter(child: SizedBox(height: 96)));
 
+    // Reordering replaces the masonry sliver. List and grid children can
+    // instead retain their focus via their note keys.
+    if (layout == LibraryLayout.masonry &&
+        _displayedSort != c.sort &&
+        _displayedView == (c.viewKey, compact)) {
+      if (_focusedNoteId(FocusManager.instance.primaryFocus) case final id?) {
+        _restoreNoteFocus(id, compact: compact);
+      }
+    }
+    _displayedSort = c.sort;
+    _updateScrollView(compact);
     return Scrollbar(
       controller: _scroll,
       child: CustomScrollView(controller: _scroll, slivers: slivers),
@@ -1356,15 +1418,11 @@ class _OverflowMenu extends StatelessWidget {
         menuLabel(context, 'View'),
         _LayoutPopupMenuEntry(selected: c.layout),
         menuLabel(context, 'Sort by'),
-        for (final (v, label) in [
-          (NoteSort.modified, 'Modified'),
-          (NoteSort.created, 'Created'),
-          (NoteSort.title, 'Title'),
-        ])
+        for (final v in NoteSort.values)
           menuItem(
             context,
             'sort:${v.name}',
-            label,
+            noteSortLabel(v),
             checked: c.sort == v,
             reserveIcon: true,
           ),

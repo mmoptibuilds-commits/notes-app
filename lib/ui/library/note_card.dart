@@ -455,6 +455,62 @@ class NoteRow extends StatelessWidget {
       now: now,
     );
 
+    Widget title({int lines = 1}) => Text(
+      parts.head,
+      maxLines: lines,
+      overflow: TextOverflow.ellipsis,
+      style: st.title,
+    );
+
+    Widget details({required bool stacked}) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (stacked) ...[
+          title(lines: 2),
+          if (tags.isNotEmpty) Wrap(spacing: 6, runSpacing: 2, children: tags),
+        ] else
+          LayoutBuilder(
+            builder: (context, box) => Row(
+              children: [
+                Flexible(child: title()),
+                for (final t in tags) ...[
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth * 0.45),
+                    child: t,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        if (showBody) ...[
+          const SizedBox(height: 2),
+          Text.rich(
+            hasSnippet
+                ? snippetSpan(item.snippet, st.body, st.match)
+                : previewSpan(firstBodyLine, st.body, p),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
+      ],
+    );
+
+    final dateAndPin = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (n.pinned) ...[
+          Icon(Icons.push_pin_rounded, size: 12, color: p.accent),
+          const SizedBox(width: 3),
+        ],
+        Text(date, style: st.meta),
+      ],
+    );
+    final progress = n.tasksTotal > 0
+        ? Text('${n.tasksDone}/${n.tasksTotal}', style: st.progress)
+        : null;
+
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
       // A one-line row still has to be a comfortable touch target.
@@ -464,84 +520,51 @@ class NoteRow extends StatelessWidget {
         ),
         child: Align(
           alignment: Alignment.centerLeft,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    LayoutBuilder(
-                      builder: (context, box) => Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              parts.head,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: st.title,
-                            ),
-                          ),
-                          // Tags give way before the title does, but never take
-                          // more than their share of a narrow row.
-                          for (final t in tags) ...[
-                            const SizedBox(width: 6),
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: box.maxWidth * 0.45,
-                              ),
-                              child: t,
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                    if (showBody) ...[
-                      const SizedBox(height: 2),
-                      Text.rich(
-                        hasSnippet
-                            ? snippetSpan(item.snippet, st.body, st.match)
-                            : previewSpan(firstBodyLine, st.body, p),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+          child: LayoutBuilder(
+            builder: (context, box) {
+              // Keep the title and preview column wide enough at larger scales.
+              final titleScale =
+                  MediaQuery.textScalerOf(context).scale(14.5) / 14.5;
+              if (box.maxWidth < 220 * titleScale) {
+                return Padding(
+                  padding: EdgeInsets.only(right: selected ? 24 : 0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      details(stacked: true),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 2,
+                        children: [dateAndPin, ?progress],
                       ),
                     ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              Padding(
-                padding: EdgeInsets.only(right: selected ? 24 : 0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
+                  ),
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: details(stacked: false)),
+                  const SizedBox(width: 10),
+                  Padding(
+                    padding: EdgeInsets.only(right: selected ? 24 : 0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (n.pinned) ...[
-                          Icon(
-                            Icons.push_pin_rounded,
-                            size: 12,
-                            color: p.accent,
-                          ),
-                          const SizedBox(width: 3),
+                        dateAndPin,
+                        if (progress != null) ...[
+                          const SizedBox(height: 1),
+                          progress,
                         ],
-                        Text(date, style: st.meta),
                       ],
                     ),
-                    if (n.tasksTotal > 0) ...[
-                      const SizedBox(height: 1),
-                      Text(
-                        '${n.tasksDone}/${n.tasksTotal}',
-                        style: st.progress,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),

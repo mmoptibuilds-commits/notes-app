@@ -107,7 +107,7 @@ void main() {
 
       expect(sidebar('Unfiled'), findsOneWidget);
       expect(find.text('No unfiled notes yet.'), findsOneWidget);
-      expect(find.text('Choose New note to write one.'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, 'New note'), findsOneWidget);
       expect(
         tester.getTopLeft(sidebar('All notes')).dy,
         lessThan(tester.getTopLeft(sidebar('Unfiled')).dy),
@@ -126,13 +126,40 @@ void main() {
       s.services.settings.startupView = StartupView.all;
       await pumpLibrary(tester, s, size: desktop);
 
-      expect(
-        find.text('No notes yet. Choose New note to write one.'),
-        findsOneWidget,
-      );
-      expect(find.text('New note'), findsOneWidget);
+      expect(find.text('No notes yet.'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, 'New note'), findsOneWidget);
       expect(find.byType(FloatingActionButton), findsNothing);
     });
+
+    testWidgets(
+      'keyboard clears an unmatched search back to the selected folder',
+      (tester) async {
+        await open(tester);
+        await goto(tester, 'Work');
+        final search = find.descendant(
+          of: find.byType(LibrarySearchField),
+          matching: find.byType(TextField),
+        );
+        await tester.enterText(search, 'no such note');
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pumpAndSettle();
+        final clear = find.widgetWithText(TextButton, 'Clear search');
+        expect(clear, findsOneWidget);
+        bool clearFocused() =>
+            FocusManager.instance.primaryFocus?.context
+                ?.findAncestorWidgetOfExactType<TextButton>() ==
+            tester.widget<TextButton>(clear);
+        for (var i = 0; i < 20 && !clearFocused(); i++) {
+          await key(tester, LogicalKeyboardKey.tab);
+        }
+        expect(clearFocused(), isTrue);
+        await key(tester, LogicalKeyboardKey.enter);
+        expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        expect(libraryTitle('Work'), findsOneWidget);
+        expect(row('Quarter roadmap'), findsOneWidget);
+        expect(row('Passport'), findsNothing);
+      },
+    );
 
     testWidgets('navigates: folder, Archive, Trash, All notes', (tester) async {
       final s = await open(tester);

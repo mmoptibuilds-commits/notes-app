@@ -176,14 +176,7 @@ void main() {
       expect(seed.services.settings.startupView, StartupView.unfiled);
       expect(libraryTitle('Unfiled'), findsOneWidget);
       expect(find.text('No unfiled notes yet.'), findsOneWidget);
-      expect(
-        find.text(
-          form == 'phone'
-              ? 'Tap + to write one.'
-              : 'Choose New note to write one.',
-        ),
-        findsOneWidget,
-      );
+      expect(find.widgetWithText(TextButton, 'New note'), findsOneWidget);
       await _capture(
         tester,
         form,

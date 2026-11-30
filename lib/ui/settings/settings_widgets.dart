@@ -319,9 +319,11 @@ class _SegmentedChoiceMenu<T> extends StatelessWidget {
                       ? Icon(Icons.check_rounded, size: 18, color: p.accent)
                       : null,
                 ),
-                Text(
-                  labelOf(v),
-                  style: TextStyle(fontSize: 13.5, color: p.text),
+                Flexible(
+                  child: Text(
+                    labelOf(v),
+                    style: TextStyle(fontSize: 13.5, color: p.text),
+                  ),
                 ),
               ],
             ),
@@ -340,7 +342,7 @@ class _SegmentedChoiceMenu<T> extends StatelessWidget {
             Expanded(
               child: Text(
                 labelOf(value),
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 13.5, color: p.textMuted),
               ),

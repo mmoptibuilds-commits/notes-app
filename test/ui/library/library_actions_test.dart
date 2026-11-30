@@ -34,7 +34,7 @@ void main() {
         await pumpLibrary(tester, s);
 
         expect(find.text('No unfiled notes yet.'), findsOneWidget);
-        expect(find.text('Tap + to write one.'), findsOneWidget);
+        expect(find.widgetWithText(TextButton, 'New note'), findsOneWidget);
         expect(chip('Unfiled'), findsOneWidget);
         expect(
           tester.getTopLeft(chip('All')).dx,
@@ -128,7 +128,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(chip('Unfiled'), findsOneWidget);
       expect(chip('Work'), findsOneWidget);
-      expect(find.text('No notes yet. Tap + to write one.'), findsOneWidget);
+      expect(find.text('No notes yet.'), findsOneWidget);
     });
 
     testWidgets('a new note created from Unfiled remains unfiled', (
@@ -259,12 +259,22 @@ void main() {
       expect(find.byWidgetPredicate(hasEmphasis), findsOneWidget);
       expect(find.text('Passport'), findsNothing);
 
+      await tester.tap(noteItems());
+      await tester.pumpAndSettle();
+      Navigator.of(tester.element(find.byType(EditorScreen))).pop();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'washer',
+      );
+      expect(noteItems(), findsOneWidget);
+
       await tester.enterText(find.byType(TextField), 'zzzz');
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pumpAndSettle();
       expect(find.text('No notes match "zzzz".'), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Close search'));
+      await tester.tap(find.widgetWithText(TextButton, 'Clear search'));
       await tester.pumpAndSettle();
       expect(find.text('Passport'), findsOneWidget);
       expect(find.text('Work'), findsOneWidget);

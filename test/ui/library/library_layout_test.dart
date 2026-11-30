@@ -1,4 +1,8 @@
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notes/data/app_settings.dart';
@@ -132,6 +136,48 @@ void main() {
     });
   }
 
+  testWidgets('a saved sort is active on reopening the library menu', (
+    tester,
+  ) async {
+    final s = seedLibrary();
+    addTearDown(s.services.close);
+    s.services.settings.write('sort', 'created');
+    final saved = AppSettings(s.services.db);
+    addTearDown(saved.dispose);
+    expect(saved.sort, NoteSort.created);
+
+    await pumpLibrary(tester, s, size: const Size(1280, 800));
+    await openMenu(tester);
+    Finder sortOption(String label) => find.ancestor(
+      of: find.text(label),
+      matching: find.byWidgetPredicate((w) => w is PopupMenuItem<String>),
+    );
+    Finder check(String label) => find.descendant(
+      of: sortOption(label),
+      matching: find.byIcon(Icons.check_rounded),
+    );
+    expect(check('Date created'), findsOneWidget);
+    expect(check('Last edited'), findsNothing);
+    expect(check('Title'), findsNothing);
+
+    final title = tester.widget<PopupMenuItem<String>>(sortOption('Title'));
+    bool titleFocused() =>
+        FocusManager.instance.primaryFocus?.context
+            ?.findAncestorWidgetOfExactType<PopupMenuItem<String>>() ==
+        title;
+    for (var i = 0; i < 20 && !titleFocused(); i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+    }
+    expect(titleFocused(), isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(s.services.settings.sort, NoteSort.title);
+    expect(s.services.settings.read('sort'), 'title');
+    final first = tester.widget<NoteCard>(noteItems().first);
+    expect(first.item.note.pinned, isTrue);
+  });
+
   testWidgets('sort from the menu reorders and persists', (tester) async {
     final s = seedLibrary();
     addTearDown(s.services.close);
@@ -143,6 +189,50 @@ void main() {
     final later = tester.getTopLeft(find.text('Passport')).dy;
     expect(first, lessThan(later));
   });
+
+  for (final layout in LibraryLayout.values) {
+    testWidgets('${layout.name} sort keeps the keyboard on the same note ID', (
+      tester,
+    ) async {
+      final s = seedLibrary();
+      addTearDown(s.services.close);
+      s.services.settings.layout = layout;
+      await pumpLibrary(tester, s, size: const Size(1280, 800));
+
+      String? focusedNote() {
+        final context = FocusManager.instance.primaryFocus?.context;
+        return (context?.findAncestorWidgetOfExactType<NoteRow>()?.item ??
+                context?.findAncestorWidgetOfExactType<NoteCard>()?.item)
+            ?.note
+            .id;
+      }
+
+      final id = s.ids['short']!;
+      for (var i = 0; i < 40 && focusedNote() != id; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+      }
+      expect(focusedNote(), id);
+      final before = s.services.notes.listNotes().map((n) => n.id).toList();
+
+      s.services.settings.sort = NoteSort.title;
+      await tester.pumpAndSettle();
+      expect(
+        s.services.notes
+            .listNotes(sort: NoteSort.title)
+            .map((n) => n.id)
+            .toList()
+            .indexOf(id),
+        isNot(before.indexOf(id)),
+      );
+      expect(focusedNote(), id);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditorScreen>(find.byType(EditorScreen)).noteId, id);
+      await tapTip(tester, 'Close note');
+      expect(focusedNote(), id);
+    });
+  }
 
   testWidgets(
     'card shows title, preview, date, progress, pin and review marker',
@@ -190,14 +280,83 @@ void main() {
     final s = freshServices();
     addTearDown(s.services.close);
     await pumpLibrary(tester, s);
-    expect(find.text('No notes yet. Tap + to write one.'), findsOneWidget);
+    expect(find.text('No notes yet.'), findsOneWidget);
     expect(find.byType(FloatingActionButton), findsOneWidget);
     await menuTap(tester, 'Trash');
     expect(find.text('Trash is empty.'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'New note'), findsNothing);
     expect(find.byType(FloatingActionButton), findsNothing);
     await menuTap(tester, 'Archive');
     expect(find.text('Archive is empty.'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'New note'), findsNothing);
   });
+
+  testWidgets('empty-folder New note creates in that folder on Android', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final s = freshServices();
+    addTearDown(s.services.close);
+    final folder = s.services.notes.createFolder('Travel');
+    await pumpLibrary(tester, s, size: const Size(320, 640));
+    await tester.tap(find.text('Travel'));
+    await tester.pumpAndSettle();
+    expect(find.text('No notes in this folder.'), findsOneWidget);
+    final action = find.widgetWithText(TextButton, 'New note');
+    expect(tester.getSize(action).height, greaterThanOrEqualTo(48));
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<EditorScreen>(find.byType(EditorScreen)).folderId,
+      folder.id,
+    );
+    await tester.enterText(find.byType(TextField).last, 'Train times');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.byType(EditorScreen))).pop();
+    await tester.pumpAndSettle();
+    expect(libraryTitle('Travel'), findsOneWidget);
+    expect(find.text('Train times'), findsOneWidget);
+    expect(s.services.notes.listNotes().single.folderId, folder.id);
+  });
+
+  for (final (platform, size, theme, scale) in [
+    (TargetPlatform.android, const Size(320, 640), AppTheme.amoled, 3.0),
+    (TargetPlatform.linux, const Size(1280, 800), AppTheme.light, 2.0),
+  ]) {
+    testWidgets('title, preview and date stay readable on ${platform.name}', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+      final s = freshServices();
+      addTearDown(s.services.close);
+      s.services.settings.theme = theme;
+      s.services.settings.layout = LibraryLayout.list;
+      s.clock.ms = DateTime(
+        DateTime.now().year - 1,
+        11,
+        21,
+      ).millisecondsSinceEpoch;
+      final note = s.services.notes.createNote(
+        title: 'Garage shelf',
+        body: paragraphs(['Fix latch']),
+      );
+      await pumpLibrary(tester, s, size: size);
+
+      final date = formatRelativeDate(note.updatedAt);
+      for (final label in ['Garage shelf', 'Fix latch', date]) {
+        final paragraph = tester.renderObject<RenderParagraph>(
+          find.text(label, findRichText: true),
+        );
+        expect(paragraph.didExceedMaxLines, isFalse, reason: label);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('FAB opens the editor in the current folder', (tester) async {
     final s = seedLibrary();
@@ -272,6 +431,45 @@ void main() {
         expect(position(tester).pixels, before);
       });
     }
+
+    testWidgets('closing the pane restores the full library scroll position', (
+      tester,
+    ) async {
+      final s = many();
+      addTearDown(s.services.close);
+      s.services.settings.layout = LibraryLayout.list;
+      await pumpLibrary(tester, s, size: const Size(1280, 800));
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -900));
+      await tester.pumpAndSettle();
+      final fullOffset = position(tester).pixels;
+      expect(fullOffset, greaterThan(500));
+
+      await tester.tap(noteItems().hitTestable().at(2));
+      await tester.pumpAndSettle();
+      expect(find.byType(EditorScreen), findsOneWidget);
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
+      await tester.pumpAndSettle();
+      expect(position(tester).pixels, isNot(fullOffset));
+
+      await tapTip(tester, 'Close note');
+      expect(position(tester).pixels, fullOffset);
+    });
+
+    testWidgets('sorting while scrolled keeps the library offset', (
+      tester,
+    ) async {
+      final s = many();
+      addTearDown(s.services.close);
+      s.services.settings.layout = LibraryLayout.masonry;
+      await pumpLibrary(tester, s);
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -900));
+      await tester.pumpAndSettle();
+      final before = position(tester).pixels;
+      expect(before, greaterThan(500));
+      await menuTap(tester, 'Title');
+      expect(s.services.settings.sort, NoteSort.title);
+      expect(position(tester).pixels, before);
+    });
 
     testWidgets('each view keeps its own offset', (tester) async {
       final s = many();

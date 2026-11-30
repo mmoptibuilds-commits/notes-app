@@ -59,7 +59,7 @@ void main() {
       tester.getTopLeft(find.byTooltip('Grid')).dy,
       lessThan(top('Sort by')),
     );
-    expect(top('Sort by'), lessThan(top('Modified')));
+    expect(top('Sort by'), lessThan(top('Last edited')));
     expect(top('Title'), lessThan(top('Settings')));
     expect(item('1'), findsNWidgets(3));
     expect(item('Empty Trash'), findsNothing);
@@ -145,7 +145,7 @@ void main() {
     );
     expect(scrollable.position.maxScrollExtent, greaterThan(0));
     expect(tester.takeException(), isNull);
-    await tester.drag(find.text('Modified'), const Offset(0, -180));
+    await tester.drag(find.text('Last edited'), const Offset(0, -180));
     await tester.pumpAndSettle();
     expect(scrollable.position.pixels, greaterThan(0));
     expect(tester.takeException(), isNull);

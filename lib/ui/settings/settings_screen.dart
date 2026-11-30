@@ -6,6 +6,7 @@ import '../../data/app_settings.dart';
 import '../../data/note_repository.dart' show NoteSort;
 import '../help/help_screen.dart';
 import '../help/help_shortcuts.dart';
+import '../library/note_sort_label.dart';
 import '../material.dart';
 import '../shortcuts/shortcut_defs.dart';
 import '../shortcuts/shortcut_guards.dart';
@@ -83,12 +84,6 @@ String _startupViewLabel(StartupView view) => switch (view) {
   StartupView.unfiled => 'Unfiled',
   StartupView.all => 'All notes',
   StartupView.last => 'Last viewed',
-};
-
-String _sortLabel(NoteSort s) => switch (s) {
-  NoteSort.modified => 'Modified',
-  NoteSort.created => 'Created',
-  NoteSort.title => 'Title',
 };
 
 String _fontLabel(AppFont f) => f.label;
@@ -214,7 +209,7 @@ class LibrarySection extends StatelessWidget {
           SegmentedRow<NoteSort>(
             title: 'Sort by',
             values: NoteSort.values,
-            labelOf: _sortLabel,
+            labelOf: noteSortLabel,
             value: s.sort,
             onChanged: (v) => s.sort = v,
           ),

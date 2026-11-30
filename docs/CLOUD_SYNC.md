@@ -276,8 +276,10 @@ so a missing row becomes missing, a different ID becomes a mismatch, and an
 upload still owned by another device stays retryable as uploading. Push row
 conflicts remain genuine conflicts. The blob-download `Blob not found` response
 remains an unavailable attachment, and does not mark the library missing.
-Uploading errors retry with backoff and show that another device is re-uploading
-the library; they never trigger an automatic re-link.
+An upload owned by a different active device retries with backoff and shows that
+the device is re-uploading the library. An interrupted upload owned by this
+device resumes locally, and a revoked previous uploader can be recovered after
+the local snapshot is verified. These cases never trigger an automatic re-link.
 
 1. Pull: `GET /changes?since=pull_seq` page by page. Each page is applied in one
    transaction together with the cursor, `cloud_notes` updates and the local clock

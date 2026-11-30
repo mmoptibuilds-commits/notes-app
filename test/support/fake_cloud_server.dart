@@ -107,6 +107,35 @@ class FakeCloudServer implements CloudApi {
               }),
             );
           }
+        } else if (request.uri.path == '/v1/library/init' &&
+            request.method == 'POST') {
+          if (request.headers.value(HttpHeaders.authorizationHeader) !=
+              'Bearer test-access') {
+            response.statusCode = HttpStatus.unauthorized;
+            response.write(jsonEncode(_error('auth', 'Sign in.')));
+          } else {
+            await utf8.decoder.bind(request).join();
+            initCalls++;
+            if (state == 'empty') {
+              state = 'uploading';
+              uploaderDeviceId = deviceId;
+              response.write(
+                jsonEncode({'libraryId': libraryId, 'deviceId': deviceId}),
+              );
+            } else {
+              response.statusCode = HttpStatus.conflict;
+              response.write(
+                jsonEncode({
+                  'error': 'exists',
+                  'library': {
+                    'libraryId': libraryId,
+                    'state': state,
+                    'seq': seq,
+                  },
+                }),
+              );
+            }
+          }
         } else if (request.uri.path == '/v1/library/recover-upload' &&
             request.method == 'POST') {
           if (request.headers.value(HttpHeaders.authorizationHeader) !=
@@ -117,7 +146,7 @@ class FakeCloudServer implements CloudApi {
             final body = (jsonDecode(
               await utf8.decoder.bind(request).join(),
             ) as Map).cast<String, Object?>();
-            final recovered = await recoverUpload(
+            final recovered = await _recoverUpload(
               body['libraryId'] as String,
               body['expectedSeq'] as int,
               body['previousUploaderDeviceId'] as String,
@@ -333,6 +362,12 @@ class FakeCloudServer implements CloudApi {
     initCalls++;
     await _before();
     if (state != 'empty') {
+      if (state == 'uploading') {
+        throw const CloudApiException(
+          CloudErrorKind.libraryUploading,
+          'Cloud library is being re-uploaded by another device. Sync will retry automatically.',
+        );
+      }
       throw const CloudApiException(
         CloudErrorKind.conflict,
         'Cloud library already exists.',
@@ -350,6 +385,14 @@ class FakeCloudServer implements CloudApi {
     String previousUploaderDeviceId,
   ) async {
     await _before();
+    return _recoverUpload(id, expectedSeq, previousUploaderDeviceId);
+  }
+
+  Future<Map<String, Object?>> _recoverUpload(
+    String id,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) async {
     recoveryCalls.add((id, expectedSeq, previousUploaderDeviceId));
     final transferring =
         uploaderDeviceId == previousUploaderDeviceId &&

@@ -808,7 +808,8 @@ class CloudService extends ChangeNotifier {
           );
         } on CloudApiException catch (e) {
           if (e.kind != CloudErrorKind.conflict &&
-              e.kind != CloudErrorKind.libraryMismatch) {
+              e.kind != CloudErrorKind.libraryMismatch &&
+              e.kind != CloudErrorKind.libraryUploading) {
             rethrow;
           }
           existing = await api.library();

@@ -298,3 +298,60 @@ review remains unverified. No files were staged or committed.
   and have an independent reviewer inspect that exact commit.
 - If UI review is available, verify relink counts and confirmation at phone and
   desktop widths and across the three themes.
+
+## Fix round 5
+
+- Task: resume an initial upload after `POST /v1/library/init` committed but its
+  response was lost, recover an unlinked upload from a revoked previous owner,
+  and preserve the retryable status only when another active device still owns
+  the upload.
+- Owner: sole writer of this worktree.
+- Branch/worktree: `codex/v133-setup`,
+  `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`.
+- Base SHA and `HEAD` before edits: `0de0bf54e57236f2d21e0dd5136137ecb86b434e`.
+- Candidate SHA: none; no Git add/commit was performed.
+- Changed files: `lib/sync/cloud/cloud_service.dart`,
+  `test/support/fake_cloud_server.dart`,
+  `test/sync/cloud/cloud_service_test.dart`, `docs/CLOUD_SYNC.md`, and this
+  handover. No Worker, migration, or UI files changed.
+
+### Implementation
+
+`uploadLibrary` now handles an init `libraryUploading` response the same way as
+an init conflict: it reads the current library, verifies the remote manifest
+against the local snapshot, resumes directly if this device owns the upload,
+or asks the Worker to recover ownership. The Worker continues to refuse an
+active previous uploader; that refusal is what surfaces the retryable
+“being re-uploaded by another device” status. The sync guide now documents the
+same-device, revoked-owner, and active-owner cases.
+
+The fake HTTP server now emits the Worker-shaped `409 exists` response for an
+existing library. The service regression tests route init and recovery through
+`HttpCloudApi`, so they exercise the real HTTP classifier. The direct fake API
+also returns the same `libraryUploading` kind for an existing uploading
+library.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Baseline `flutter test --no-pub test/sync/cloud/cloud_service_test.dart` before the service fix | Reproduced 6 failures: the three new retry/recovery regressions and three existing upload-recovery cases blocked by the fake's classifier-equivalent `libraryUploading` response. |
+| Focused cloud files: `cloud_service_test.dart`, `http_cloud_api_test.dart`, `fake_cloud_server_test.dart`, `library_response_classification_test.dart`, `matrix_join_test.dart` | Passed: 107 tests. |
+| `dart format lib test tool` | Passed: 256 files checked, 1 changed (`cloud_service_test.dart`). |
+| `flutter analyze --no-pub` | Passed: `No issues found!`. |
+| `git diff --check` | Passed. |
+| Full `flutter test --no-pub`, with `CLOUD_LIVE_URL` unset and a missing `NOTES_PRIVATE_BACKUP` path | Passed: 1,842 passed, 7 skipped. The skips require release build output or an explicitly configured test Worker. |
+
+The first full-suite invocation set `CLOUD_LIVE_URL` to an empty string. Since
+the live tests treat any present value as configured, four live tests ran and
+failed against that invalid empty URL. The corrected invocation unsets the
+variable; the isolated live Worker was not used. The configured SDK cache is
+read-only, so commands used `/tmp/notes-flutter-sdk` with loopback enabled.
+
+### Remaining work and next step
+
+- This is an uncommitted candidate on the assigned branch. No Worker or live
+  backend checks were needed. Independent clean-worktree review is not assigned
+  in this worktree; the coordinator owns review, staging and commit.
+- The required post-handover full suite passed: 1,842 passed, 7 skipped. Leave
+  the diff unstaged for coordinator review, then stop.

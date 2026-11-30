@@ -14,6 +14,116 @@ import '../../support/fake_cloud_server.dart';
 
 void main() {
   test(
+    'a lost init reply resumes an unlinked same-device upload over HTTP',
+    () async {
+      final fixture = await _httpUploadFixture(
+        deviceId: 'resume-device',
+        loseNextInitResponse: true,
+      );
+      final note = fixture.repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000090',
+        title: 'synthetic resumed upload',
+      );
+      final backup = await fixture.service.createVerifiedBackup();
+
+      await expectLater(
+        fixture.service.uploadLibrary(backup),
+        throwsA(
+          isA<CloudApiException>().having(
+            (error) => error.kind,
+            'kind',
+            CloudErrorKind.network,
+          ),
+        ),
+      );
+      expect(fixture.server.state, 'uploading');
+      expect(fixture.server.uploaderDeviceId, 'resume-device');
+      expect(fixture.db.getMeta('cloud.library_id'), isNull);
+      expect(fixture.db.getMeta('cloud.phase'), 'uploading');
+
+      await fixture.service.uploadLibrary(backup);
+
+      expect(fixture.server.initCalls, 2);
+      expect(fixture.server.libraryCalls, greaterThanOrEqualTo(1));
+      expect(fixture.server.recoveryCalls, isEmpty);
+      expect(fixture.server.state, 'ready');
+      expect(
+        fixture.server.records['note:${note.id}']?.row['title'],
+        note.title,
+      );
+      expect(fixture.db.getMeta('cloud.library_id'), fixture.server.libraryId);
+      expect(fixture.service.status.phase, CloudPhase.ready);
+    },
+  );
+
+  test('an unlinked upload recovers through HTTP after its previous uploader is revoked', () async {
+    final fixture = await _httpUploadFixture(
+      deviceId: 'replacement-device',
+      initialState: 'uploading',
+      uploaderDeviceId: 'revoked-device',
+    );
+    final note = fixture.repo.createNote(
+      id: 'd0000000-0000-4000-8000-000000000089',
+      title: 'synthetic recovered upload',
+    );
+
+    await fixture.service.uploadLibrary(
+      await fixture.service.createVerifiedBackup(),
+    );
+
+    expect(fixture.server.recoveryCalls, [
+      ('test-library', 0, 'revoked-device'),
+    ]);
+    expect(fixture.server.uploaderDeviceId, 'replacement-device');
+    expect(fixture.server.state, 'ready');
+    expect(fixture.server.records['note:${note.id}']?.row['title'], note.title);
+    expect(fixture.db.getMeta('cloud.library_id'), fixture.server.libraryId);
+  });
+
+  test(
+    'an active different uploader remains surfaced as re-uploading over HTTP',
+    () async {
+      final fixture = await _httpUploadFixture(
+        deviceId: 'replacement-device',
+        initialState: 'uploading',
+        uploaderDeviceId: 'active-device',
+        uploaderActive: true,
+      );
+      fixture.repo.createNote(
+        id: 'd0000000-0000-4000-8000-000000000088',
+        title: 'synthetic active upload',
+      );
+
+      await expectLater(
+        fixture.service.uploadLibrary(
+          await fixture.service.createVerifiedBackup(),
+        ),
+        throwsA(
+          isA<CloudApiException>()
+              .having(
+                (error) => error.kind,
+                'kind',
+                CloudErrorKind.libraryUploading,
+              )
+              .having(
+                (error) => error.message,
+                'message',
+                contains('being re-uploaded by another device'),
+              ),
+        ),
+      );
+
+      expect(fixture.server.recoveryCalls, [
+        ('test-library', 0, 'active-device'),
+      ]);
+      expect(fixture.server.uploaderDeviceId, 'active-device');
+      expect(fixture.service.status.lastError, contains('being re-uploaded'));
+      expect(fixture.service.needsRelink, isFalse);
+      expect(fixture.db.getMeta('cloud.library_id'), isNull);
+    },
+  );
+
+  test(
     'upload recovery compares rows and resumes a partial attachment',
     () async {
       final db = AppDatabase.open(null);
@@ -1507,5 +1617,99 @@ class _ManualTimer implements Timer {
     if (!_active) return;
     if (!periodic) _active = false;
     callback();
+  }
+}
+
+Future<_HttpUploadFixture> _httpUploadFixture({
+  required String deviceId,
+  String initialState = 'empty',
+  String? uploaderDeviceId,
+  bool uploaderActive = false,
+  bool loseNextInitResponse = false,
+}) async {
+  final db = AppDatabase.open(null);
+  addTearDown(db.close);
+  final repo = NoteRepository(db);
+  final sessions = MemoryCloudSessionStore()
+    ..session = CloudSession(
+      deviceId: deviceId,
+      access: 'test-access',
+      accessExp: 9999999999,
+      refresh: 'test-refresh',
+    );
+  final server =
+      _HttpClassifyingFakeCloudServer(deviceId: deviceId, sessions: sessions)
+        ..state = initialState
+        ..uploaderDeviceId = uploaderDeviceId
+        ..loseNextInitResponse = loseNextInitResponse;
+  if (uploaderActive && uploaderDeviceId != null) {
+    server.activeDeviceIds.add(uploaderDeviceId);
+  }
+  await server.startHttpApi();
+  addTearDown(server.closeHttpServer);
+  final directory = await Directory.systemTemp.createTemp('notes-http-upload-');
+  addTearDown(() => directory.delete(recursive: true));
+  final service = CloudService(
+    repo: repo,
+    api: server,
+    sessions: sessions,
+    dataDir: directory.path,
+    deviceName: 'Synthetic',
+    loginLauncher: null,
+    unavailable: false,
+  );
+  addTearDown(service.dispose);
+  return _HttpUploadFixture(db, repo, server, service);
+}
+
+class _HttpUploadFixture {
+  const _HttpUploadFixture(this.db, this.repo, this.server, this.service);
+
+  final AppDatabase db;
+  final NoteRepository repo;
+  final _HttpClassifyingFakeCloudServer server;
+  final CloudService service;
+}
+
+class _HttpClassifyingFakeCloudServer extends FakeCloudServer {
+  _HttpClassifyingFakeCloudServer({
+    required super.deviceId,
+    required this.sessions,
+  });
+
+  final MemoryCloudSessionStore sessions;
+  HttpCloudApi? _httpApi;
+  bool loseNextInitResponse = false;
+
+  Future<void> startHttpApi() async {
+    final url = await startHttpServer();
+    _httpApi = HttpCloudApi(baseUrl: url, sessions: sessions);
+  }
+
+  @override
+  Future<Map<String, Object?>> initLibrary() async {
+    final result = await _httpApi!.initLibrary();
+    if (loseNextInitResponse) {
+      loseNextInitResponse = false;
+      throw const CloudApiException(
+        CloudErrorKind.network,
+        'Injected lost init response.',
+      );
+    }
+    return result;
+  }
+
+  @override
+  Future<Map<String, Object?>> recoverUpload(
+    String id,
+    int expectedSeq,
+    String previousUploaderDeviceId,
+  ) => _httpApi!.recoverUpload(id, expectedSeq, previousUploaderDeviceId);
+
+  @override
+  Future<void> closeHttpServer() async {
+    _httpApi?.close();
+    _httpApi = null;
+    await super.closeHttpServer();
   }
 }

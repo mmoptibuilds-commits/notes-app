@@ -61,7 +61,7 @@ void main() {
       await service.join(report);
 
       expect(targetDb.getMeta('cloud.library_id'), server.libraryId);
-      expect(targetDb.getMeta('cloud.pull_seq'), isNull);
+      expect(targetDb.getMeta('cloud.pull_seq'), '0');
       final retry = timers.singleWhere(
         (timer) =>
             timer.isActive && timer.duration == const Duration(seconds: 45),
@@ -81,6 +81,177 @@ void main() {
       expect(targetDb.getMeta('cloud.pull_seq'), '1');
       expect(target.getNote(matrixId1)?.title, 'synthetic join target');
       expect(service.status.needsAttention, isFalse);
+    },
+  );
+
+  test(
+    're-link inspection Retry-After blocks confirmation without more requests',
+    () async {
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(title: 'synthetic relink row', id: matrixId1);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      await CloudSyncEngine(repo, server).sync();
+      server.libraryId = 'replacement-library';
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: repo,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+      await service.start();
+      expect(service.needsRelink, isTrue);
+      final report = await service.inspectForRelink();
+      expect(report.compatible, isTrue);
+
+      server
+        ..failStatusAtRequest = server.requestCount + 1
+        ..failRetryAfter = '45';
+      await expectLater(
+        service.inspectForRelink(),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.rateLimited)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                greaterThan(const Duration(seconds: 44)),
+              ),
+        ),
+      );
+      final callsAfterThrottle = server.requestCount;
+      await expectLater(
+        service.relink(report),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.rateLimited)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                greaterThan(const Duration(seconds: 44)),
+              ),
+        ),
+      );
+      expect(server.requestCount, callsAfterThrottle);
+      expect(db.getMeta('cloud.library_id'), 'test-library');
+      expect(db.getMeta('cloud.library_mismatch'), 'on');
+    },
+  );
+
+  test(
+    're-link confirmation applies Retry-After to later inspection',
+    () async {
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(title: 'synthetic relink row', id: matrixId1);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      await CloudSyncEngine(repo, server).sync();
+      server.libraryId = 'replacement-library';
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: repo,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+      await service.start();
+      final report = await service.inspectForRelink();
+      expect(report.compatible, isTrue);
+
+      server
+        ..failStatusAtRequest = server.requestCount + 1
+        ..failRetryAfter = '45';
+      await expectLater(
+        service.relink(report),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.rateLimited)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                greaterThan(const Duration(seconds: 44)),
+              ),
+        ),
+      );
+      final callsAfterThrottle = server.requestCount;
+      await expectLater(
+        service.inspectForRelink(),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.rateLimited)
+              .having(
+                (e) => e.retryAfter,
+                'retryAfter',
+                greaterThan(const Duration(seconds: 44)),
+              ),
+        ),
+      );
+      expect(server.requestCount, callsAfterThrottle);
+      expect(db.getMeta('cloud.library_id'), 'test-library');
+    },
+  );
+
+  test(
+    'join resets bookkeeping atomically when the saved link is stale',
+    () async {
+      final sourceDb = matrixDb();
+      final targetDb = matrixDb();
+      addTearDown(sourceDb.close);
+      addTearDown(targetDb.close);
+      final source = NoteRepository(sourceDb);
+      final target = NoteRepository(targetDb);
+      source.createNote(title: 'synthetic exact row', id: matrixId1);
+      final server = FakeCloudServer();
+      sourceDb.transaction(
+        () => sourceDb.setMeta('cloud.library_id', server.libraryId),
+      );
+      await CloudSyncEngine(source, server).sync();
+      cloneServerRowsTo(server, target);
+      targetDb.transaction(() {
+        targetDb.setMeta('cloud.library_id', 'stale-library');
+        targetDb.setMeta('cloud.pull_seq', '91');
+        targetDb.setMeta('cloud.push_seq', '73');
+        targetDb.setMeta('cloud.enabled', 'on');
+        targetDb.execute(
+          '''INSERT INTO cloud_notes(kind,id,rev,digest,base_title)
+           VALUES('note', ?, 9, 'stale-digest', 'stale base')''',
+          [matrixId1],
+        );
+      });
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: target,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+      final report = await service.inspectForJoin();
+      expect(report.exact, isTrue);
+      server.failNextChangesRetryAfter = const Duration(seconds: 45);
+
+      await service.join(report);
+
+      expect(targetDb.getMeta('cloud.library_id'), server.libraryId);
+      expect(targetDb.getMeta('cloud.pull_seq'), '0');
+      expect(targetDb.getMeta('cloud.push_seq'), '0');
+      expect(targetDb.select('SELECT * FROM cloud_notes'), isEmpty);
     },
   );
 
@@ -200,6 +371,60 @@ void main() {
       expect(
         server.records['note:$matrixId1']?.row['title'],
         'unrelated cloud version',
+      );
+    },
+  );
+
+  test(
+    're-link rejects a report when the remote changes before confirmation',
+    () async {
+      final db = matrixDb();
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      repo.createNote(title: 'synthetic agreed row', id: matrixId1);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      await CloudSyncEngine(repo, server).sync();
+      final oldLibraryId = server.libraryId;
+      server.libraryId = 'replacement-library';
+      final dir = await matrixTempDir();
+      addTearDown(() => dir.delete(recursive: true));
+      final service = matrixService(
+        repo: repo,
+        api: server,
+        sessions: matrixSessions(),
+        dataDir: dir.path,
+      );
+      addTearDown(service.dispose);
+      await service.start();
+      final report = await service.inspectForRelink();
+      expect(report.compatible, isTrue);
+
+      final original = server.records['note:$matrixId1']!;
+      final changedRow = {...original.row, 'title': 'changed after inspection'};
+      final changedSeq = original.seq + 1;
+      server
+        ..seq = changedSeq
+        ..records['note:$matrixId1'] = CloudRecord(
+          kind: 'note',
+          id: matrixId1,
+          rev: original.rev + 1,
+          seq: changedSeq,
+          digest: recordDigest(changedRow),
+          row: changedRow,
+        );
+      final before = fullDatabaseDump(db);
+
+      await expectLater(service.relink(report), throwsA(isA<StateError>()));
+
+      expect(fullDatabaseDump(db), before);
+      expect(db.getMeta('cloud.library_id'), oldLibraryId);
+      expect(
+        server.records['note:$matrixId1']?.row['title'],
+        'changed after inspection',
       );
     },
   );

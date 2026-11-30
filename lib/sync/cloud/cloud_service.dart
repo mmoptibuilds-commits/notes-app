@@ -59,6 +59,7 @@ const cloudSaveMaxWait = Duration(seconds: 10);
 /// is one small request to the Durable Object (never to Neon).
 const cloudPollVisible = Duration(seconds: 10);
 const cloudPollHidden = Duration(seconds: 30);
+const _cloudLibraryMismatchMeta = 'cloud.library_mismatch';
 
 typedef CloudTimerFactory = Timer Function(Duration, void Function());
 typedef CloudPeriodicTimerFactory = Timer Function(Duration, void Function());
@@ -220,7 +221,8 @@ class CloudService extends ChangeNotifier {
   CloudSyncProgress _joinProgress = const CloudSyncProgress();
   bool _needsAttention = false;
   bool _libraryMismatch = false;
-  bool get needsRelink => _libraryMismatch;
+  bool get needsRelink =>
+      _libraryMismatch || repo.db.getMeta(_cloudLibraryMismatchMeta) == 'on';
   bool get active =>
       !unavailable &&
       _signedIn &&
@@ -603,6 +605,7 @@ class CloudService extends ChangeNotifier {
       _retry?.cancel();
       _retry = null;
     }
+    final previousPhase = repo.db.getMeta('cloud.phase') ?? 'signedIn';
     final snapshot = repo.db.transaction(
       () => (
         seq: repo.db.currentSeq,
@@ -676,6 +679,18 @@ class CloudService extends ChangeNotifier {
           existing = await api.library();
         } on CloudApiException catch (e) {
           if (e.kind != CloudErrorKind.notFound) rethrow;
+          _libraryMismatch = true;
+          _lastError = 'The linked cloud library is no longer available.';
+          _needsAttention = true;
+          repo.db.transaction(() {
+            repo.db.setMeta('cloud.phase', previousPhase);
+            repo.db.setMeta(_cloudLibraryMismatchMeta, 'on');
+          });
+          await stop();
+          throw const CloudApiException(
+            CloudErrorKind.libraryMismatch,
+            'The linked cloud library is no longer available.',
+          );
         }
       }
       if (existing == null) {
@@ -711,9 +726,27 @@ class CloudService extends ChangeNotifier {
         }
       }
       var uploadLibrary = existing;
+      if (linkedLibraryId != null &&
+          uploadLibrary.libraryId != linkedLibraryId) {
+        _libraryMismatch = true;
+        _lastError = 'The linked cloud library has changed.';
+        _needsAttention = true;
+        repo.db.transaction(() {
+          repo.db.setMeta('cloud.phase', previousPhase);
+          repo.db.setMeta(_cloudLibraryMismatchMeta, 'on');
+        });
+        await stop();
+        throw const CloudApiException(
+          CloudErrorKind.libraryMismatch,
+          'The linked cloud library has changed. Re-link before uploading.',
+        );
+      }
       if (uploadLibrary.state == 'ready') {
         if (linkedLibraryId == null ||
             uploadLibrary.libraryId != linkedLibraryId) {
+          repo.db.transaction(
+            () => repo.db.setMeta('cloud.phase', previousPhase),
+          );
           throw const CloudApiException(
             CloudErrorKind.libraryMismatch,
             'A ready cloud library must be checked before linking or uploading.',
@@ -728,8 +761,10 @@ class CloudService extends ChangeNotifier {
         repo.db.transaction(() {
           repo.db.setMeta('cloud.library_id', uploadLibrary.libraryId);
           repo.db.setMeta('cloud.phase', 'ready');
+          repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
           repo.db.setMeta('cloud.enabled', 'on');
         });
+        _libraryMismatch = false;
         _lastSync = clock();
         _lastError = null;
         _needsAttention = false;
@@ -777,7 +812,16 @@ class CloudService extends ChangeNotifier {
         }
       }
       final id = uploadLibrary.libraryId;
-      repo.db.transaction(() => repo.db.setMeta('cloud.library_id', id));
+      repo.db.transaction(() {
+        if (linkedLibraryId != id) {
+          repo.db.execute('DELETE FROM cloud_notes');
+          repo.db.setMeta('cloud.pull_seq', '0');
+          repo.db.setMeta('cloud.push_seq', '0');
+        }
+        repo.db.setMeta('cloud.library_id', id);
+        repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
+      });
+      _libraryMismatch = false;
       final uniqueAttachments = <String, ExportAttachment>{};
       for (final attachment in currentSnapshot.attachments) {
         if (attachment.size <= 20 * 1024 * 1024) {
@@ -867,11 +911,13 @@ class CloudService extends ChangeNotifier {
       _lastError = null;
       repo.db.transaction(() {
         repo.db.setMeta('cloud.phase', 'ready');
+        repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
         repo.db.setMeta(
           'cloud.last_sync_at',
           '${_lastSync!.millisecondsSinceEpoch}',
         );
       });
+      _libraryMismatch = false;
       _enabled = true;
       repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
       await start();
@@ -982,17 +1028,33 @@ class CloudService extends ChangeNotifier {
         'Cloud library changed.',
       );
     }
-    // Link only after both endpoints agree on the same library.
-    repo.db.transaction(() => repo.db.setMeta('cloud.library_id', id));
-    repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'signedIn'));
+    // Link only after both endpoints agree on the same library. A stale link
+    // has different row bases and cursors, so reset them with the new ID.
+    repo.db.transaction(() {
+      if (repo.db.getMeta('cloud.library_id') != id) {
+        repo.db.execute('DELETE FROM cloud_notes');
+        repo.db.setMeta('cloud.pull_seq', '0');
+        repo.db.setMeta('cloud.push_seq', '0');
+      }
+      repo.db.setMeta('cloud.library_id', id);
+      repo.db.setMeta('cloud.phase', 'signedIn');
+      repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
+      repo.db.setMeta('cloud.enabled', 'on');
+    });
     _enabled = true;
-    repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
     _libraryMismatch = false;
     await start();
   }
 
-  Future<CloudRelinkReport> inspectForRelink() async =>
-      (await _inspectRelink()).report;
+  Future<CloudRelinkReport> inspectForRelink() async {
+    _throwIfRetryBlocked();
+    try {
+      return (await _inspectRelink()).report;
+    } on CloudApiException catch (e) {
+      _rememberRetryAfter(e);
+      rethrow;
+    }
+  }
 
   Future<_CloudRelinkInspection> _inspectRelink() async {
     final previousLibraryId = repo.db.getMeta('cloud.library_id');
@@ -1139,10 +1201,17 @@ class CloudService extends ChangeNotifier {
   }
 
   Future<void> relink(CloudRelinkReport report) async {
+    _throwIfRetryBlocked();
     if (!report.compatible) {
       throw StateError('The cloud library cannot be safely re-linked.');
     }
-    final inspection = await _inspectRelink();
+    late final _CloudRelinkInspection inspection;
+    try {
+      inspection = await _inspectRelink();
+    } on CloudApiException catch (e) {
+      _rememberRetryAfter(e);
+      rethrow;
+    }
     if (!inspection.report.compatible ||
         report.previousLibraryId != inspection.report.previousLibraryId ||
         report.libraryId != inspection.report.libraryId ||
@@ -1193,6 +1262,7 @@ class CloudService extends ChangeNotifier {
       repo.db.setMeta('cloud.pull_seq', '${inspection.library.seq}');
       repo.db.setMeta('cloud.push_seq', '$nextPushSeq');
       repo.db.setMeta('cloud.phase', 'signedIn');
+      repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
     });
     _libraryMismatch = false;
     _needsAttention = false;
@@ -1215,6 +1285,7 @@ class CloudService extends ChangeNotifier {
   /// startup. Also refreshes the in-memory persisted state after a restart.
   Future<void> restoreState() async {
     if (unavailable) return;
+    _libraryMismatch = repo.db.getMeta(_cloudLibraryMismatchMeta) == 'on';
     _signedIn = await sessions.read() != null;
     if (!_signedIn && _enabled) {
       repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'signedOut'));
@@ -1234,6 +1305,7 @@ class CloudService extends ChangeNotifier {
     }
     if (unavailable ||
         !_enabled ||
+        needsRelink ||
         (!_running && !manual) ||
         repo.db.getMeta('cloud.library_id') == null) {
       return;
@@ -1253,10 +1325,9 @@ class CloudService extends ChangeNotifier {
         await _runSyncOnce();
         nextManual = _manualSyncAgain;
         final activeDeadline = _retryAt;
-        if (!nextManual &&
-            activeDeadline != null &&
-            clock().isBefore(activeDeadline)) {
+        if (activeDeadline != null && clock().isBefore(activeDeadline)) {
           _syncAgain = false;
+          nextManual = false;
         }
       } while (_syncAgain && (_running || nextManual) && _enabled);
     } finally {
@@ -1288,11 +1359,13 @@ class CloudService extends ChangeNotifier {
       _lastNeonBackstop = _lastSync;
       repo.db.transaction(() {
         repo.db.setMeta('cloud.phase', 'ready');
+        repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
         repo.db.setMeta(
           'cloud.last_sync_at',
           '${_lastSync!.millisecondsSinceEpoch}',
         );
       });
+      _libraryMismatch = false;
       if (engine.unavailableBlobs.isNotEmpty ||
           engine.oversizedRows.isNotEmpty ||
           engine.oversizedAttachments.isNotEmpty ||
@@ -1334,6 +1407,9 @@ class CloudService extends ChangeNotifier {
             'The linked cloud library has changed. Re-link before syncing.';
         _needsAttention = true;
         _retryAt = null;
+        repo.db.transaction(
+          () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
+        );
         await stop();
       } else {
         _lastError = e.message;
@@ -1353,6 +1429,10 @@ class CloudService extends ChangeNotifier {
   Future<void> start() async {
     if (unavailable) return;
     await restoreState();
+    if (_libraryMismatch) {
+      notifyListeners();
+      return;
+    }
     if (_signedIn && repo.db.getMeta('cloud.phase') == 'uploading') {
       unawaited(_resumeUpload());
       return;
@@ -1408,6 +1488,8 @@ class CloudService extends ChangeNotifier {
 
   Future<void> _pollHead() async {
     if (!_running || _syncing) return;
+    final retryAt = _retryAt;
+    if (retryAt != null && clock().isBefore(retryAt)) return;
     try {
       final h = await api.head();
       if (h['libraryId'] != repo.db.getMeta('cloud.library_id')) {
@@ -1415,6 +1497,9 @@ class CloudService extends ChangeNotifier {
         _lastError = 'The linked cloud library has changed.';
         _needsAttention = true;
         _retryAt = null;
+        repo.db.transaction(
+          () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
+        );
         await stop();
         notifyListeners();
         return;
@@ -1478,6 +1563,33 @@ class CloudService extends ChangeNotifier {
     _scheduleRetryTimer();
   }
 
+  void _rememberRetryAfter(CloudApiException error) {
+    final wait = error.retryAfter;
+    if (wait == null) return;
+    final deadline = clock().add(wait);
+    if (_retryAt == null || deadline.isAfter(_retryAt!)) {
+      _retryAt = deadline;
+    }
+    _failures++;
+    _scheduleRetryTimer();
+  }
+
+  void _throwIfRetryBlocked() {
+    final retryAt = _retryAt;
+    if (retryAt == null) return;
+    final now = clock();
+    if (now.isBefore(retryAt)) {
+      throw CloudApiException(
+        CloudErrorKind.rateLimited,
+        'Cloud asked Notes to wait before trying again.',
+        retryAfter: retryAt.difference(now),
+      );
+    }
+    _retryAt = null;
+    _retry?.cancel();
+    _retry = null;
+  }
+
   void _scheduleRetryTimer() {
     if (!_running || _retryAt == null) return;
     _retry?.cancel();
@@ -1505,28 +1617,54 @@ class CloudService extends ChangeNotifier {
         library = await api.library();
       } on CloudApiException catch (e) {
         if (e.kind != CloudErrorKind.notFound) rethrow;
-        try {
-          final created = await api.initLibrary();
+        if (repo.db.getMeta('cloud.library_id') != null) {
+          _libraryMismatch = true;
+          _lastError = 'The linked cloud library is no longer available.';
+          _needsAttention = true;
           repo.db.transaction(
-            () => repo.db.setMeta(
-              'cloud.library_id',
-              created['libraryId'] as String,
-            ),
+            () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
           );
+          await stop();
+          notifyListeners();
+          return;
+        }
+        try {
+          await api.initLibrary();
           library = await api.library();
         } on CloudApiException catch (initError) {
           if (initError.kind != CloudErrorKind.conflict) rethrow;
           library = await api.library();
         }
       }
+      final linkedLibraryId = repo.db.getMeta('cloud.library_id');
+      if (linkedLibraryId != null && linkedLibraryId != library.libraryId) {
+        _libraryMismatch = true;
+        _lastError = 'The linked cloud library has changed.';
+        _needsAttention = true;
+        repo.db.transaction(
+          () => repo.db.setMeta(_cloudLibraryMismatchMeta, 'on'),
+        );
+        await stop();
+        notifyListeners();
+        return;
+      }
+      if (linkedLibraryId == null && library.state == 'ready') {
+        _lastError =
+            'Check the ready cloud library before linking this device.';
+        _needsAttention = true;
+        repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'signedIn'));
+        notifyListeners();
+        return;
+      }
       if (library.uploaderDeviceId != session.deviceId) {
         throw StateError('This device cannot resume the library upload.');
       }
-      repo.db.transaction(
-        () => repo.db.setMeta('cloud.library_id', library.libraryId),
-      );
       if (library.state == 'ready') {
-        repo.db.transaction(() => repo.db.setMeta('cloud.phase', 'ready'));
+        repo.db.transaction(() {
+          repo.db.setMeta('cloud.phase', 'ready');
+          repo.db.setMeta(_cloudLibraryMismatchMeta, 'off');
+        });
+        _libraryMismatch = false;
         _enabled = true;
         repo.db.transaction(() => repo.db.setMeta('cloud.enabled', 'on'));
         await start();

@@ -386,6 +386,182 @@ void main() {
     },
   );
 
+  test(
+    'upload refuses an uploading library different from the saved link',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      const noteId = 'd0000000-0000-4000-8000-000000000086';
+      repo.createNote(id: noteId, title: 'synthetic linked note');
+      db.transaction(() {
+        db.setMeta('cloud.library_id', 'saved-library');
+        db.setMeta('cloud.phase', 'ready');
+        db.setMeta('cloud.pull_seq', '12');
+        db.setMeta('cloud.push_seq', '7');
+        db.execute(
+          '''INSERT INTO cloud_notes(kind,id,rev,digest)
+             VALUES('note', ?, 3, 'old-library-digest')''',
+          [noteId],
+        );
+      });
+      final server = FakeCloudServer()
+        ..libraryId = 'different-library'
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'test-device';
+      final dir = await Directory.systemTemp.createTemp(
+        'notes-upload-linked-library-',
+      );
+      addTearDown(() => dir.delete(recursive: true));
+      final service = CloudService(
+        repo: repo,
+        api: server,
+        sessions: MemoryCloudSessionStore()
+          ..session = const CloudSession(
+            deviceId: 'test-device',
+            access: 'fake',
+            accessExp: 0,
+            refresh: 'fake',
+          ),
+        dataDir: dir.path,
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(service.dispose);
+      final backup = await service.createVerifiedBackup();
+
+      await expectLater(
+        service.uploadLibrary(backup),
+        throwsA(
+          isA<CloudApiException>().having(
+            (e) => e.kind,
+            'kind',
+            CloudErrorKind.libraryMismatch,
+          ),
+        ),
+      );
+
+      expect(db.getMeta('cloud.library_id'), 'saved-library');
+      expect(db.getMeta('cloud.phase'), 'ready');
+      expect(db.getMeta('cloud.pull_seq'), '12');
+      expect(db.getMeta('cloud.push_seq'), '7');
+      expect(db.select('SELECT * FROM cloud_notes'), hasLength(1));
+      expect(server.state, 'uploading');
+      expect(server.records, isEmpty);
+    },
+  );
+
+  test('a new upload link clears orphaned bases and cursors', () async {
+    final db = AppDatabase.open(null);
+    addTearDown(db.close);
+    final repo = NoteRepository(db);
+    const noteId = 'd0000000-0000-4000-8000-000000000084';
+    repo.createNote(id: noteId, title: 'synthetic unlinked upload');
+    db.transaction(() {
+      db.setMeta('cloud.phase', 'signedIn');
+      db.setMeta('cloud.pull_seq', '12');
+      db.setMeta('cloud.push_seq', '7');
+      db.execute(
+        '''INSERT INTO cloud_notes(kind,id,rev,digest)
+           VALUES('note', ?, 3, 'orphaned-digest')''',
+        [noteId],
+      );
+    });
+    final server = FakeCloudServer()
+      ..state = 'empty'
+      ..pushFault = (_) => const CloudApiException(
+        CloudErrorKind.rateLimited,
+        'Injected upload throttle.',
+        retryAfter: Duration(seconds: 45),
+      );
+    final dir = await Directory.systemTemp.createTemp('notes-upload-new-link-');
+    addTearDown(() => dir.delete(recursive: true));
+    final service = CloudService(
+      repo: repo,
+      api: server,
+      sessions: MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'test-device',
+          access: 'fake',
+          accessExp: 0,
+          refresh: 'fake',
+        ),
+      dataDir: dir.path,
+      deviceName: 'Synthetic',
+      loginLauncher: null,
+      unavailable: false,
+    );
+    addTearDown(service.dispose);
+    final backup = await service.createVerifiedBackup();
+
+    await expectLater(
+      service.uploadLibrary(backup),
+      throwsA(
+        isA<CloudApiException>().having(
+          (e) => e.kind,
+          'kind',
+          CloudErrorKind.rateLimited,
+        ),
+      ),
+    );
+
+    expect(db.getMeta('cloud.library_id'), server.libraryId);
+    expect(db.getMeta('cloud.pull_seq'), '0');
+    expect(db.getMeta('cloud.push_seq'), '0');
+    expect(db.select('SELECT * FROM cloud_notes'), isEmpty);
+  });
+
+  test('resuming an upload preserves a different saved library link', () async {
+    final db = AppDatabase.open(null);
+    addTearDown(db.close);
+    final repo = NoteRepository(db);
+    const noteId = 'd0000000-0000-4000-8000-000000000083';
+    repo.createNote(id: noteId, title: 'synthetic interrupted upload');
+    db.transaction(() {
+      db.setMeta('cloud.library_id', 'saved-library');
+      db.setMeta('cloud.phase', 'uploading');
+      db.setMeta('cloud.enabled', 'on');
+      db.setMeta('cloud.pull_seq', '12');
+      db.setMeta('cloud.push_seq', '7');
+      db.execute(
+        '''INSERT INTO cloud_notes(kind,id,rev,digest)
+           VALUES('note', ?, 3, 'old-library-digest')''',
+        [noteId],
+      );
+    });
+    final server = FakeCloudServer()
+      ..libraryId = 'different-library'
+      ..state = 'uploading'
+      ..uploaderDeviceId = 'test-device';
+    final service = CloudService(
+      repo: repo,
+      api: server,
+      sessions: MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'test-device',
+          access: 'fake',
+          accessExp: 0,
+          refresh: 'fake',
+        ),
+      dataDir: '',
+      deviceName: 'Synthetic',
+      loginLauncher: null,
+      unavailable: false,
+    );
+    addTearDown(service.dispose);
+
+    await service.start();
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+
+    expect(service.needsRelink, isTrue);
+    expect(db.getMeta('cloud.library_id'), 'saved-library');
+    expect(db.getMeta('cloud.pull_seq'), '12');
+    expect(db.getMeta('cloud.push_seq'), '7');
+    expect(db.select('SELECT * FROM cloud_notes'), hasLength(1));
+    expect(server.records, isEmpty);
+  });
+
   for (final rejection in [
     CloudErrorKind.pushRowRejected,
     CloudErrorKind.pushRowTooLarge,
@@ -769,6 +945,61 @@ void main() {
       expect(db.getMeta('cloud.library_id'), 'test-library');
       expect(db.currentSeq, localSequence);
       expect(db.select('SELECT * FROM cloud_notes'), isEmpty);
+
+      final requestsAtMismatch = server.requestCount;
+      await service.syncNow();
+      expect(server.requestCount, requestsAtMismatch);
+    },
+  );
+
+  test(
+    'a detected library mismatch is visible after service restart',
+    () async {
+      final db = AppDatabase.open(null);
+      addTearDown(db.close);
+      final repo = NoteRepository(db);
+      final server = FakeCloudServer();
+      db.transaction(() {
+        db.setMeta('cloud.library_id', server.libraryId);
+        db.setMeta('cloud.enabled', 'on');
+      });
+      final sessions = MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'test-device',
+          access: 'a',
+          accessExp: 1,
+          refresh: 'r',
+        );
+      final first = CloudService(
+        repo: repo,
+        api: server,
+        sessions: sessions,
+        dataDir: '',
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(first.dispose);
+      await first.start();
+      server.libraryId = 'replacement-library';
+      await first.start();
+      expect(first.needsRelink, isTrue);
+      final callsAfterMismatch = server.requestCount;
+
+      final restarted = CloudService(
+        repo: repo,
+        api: server,
+        sessions: sessions,
+        dataDir: '',
+        deviceName: 'Synthetic',
+        loginLauncher: null,
+        unavailable: false,
+      );
+      addTearDown(restarted.dispose);
+      await restarted.start();
+
+      expect(restarted.needsRelink, isTrue);
+      expect(server.requestCount, callsAfterMismatch);
     },
   );
 
@@ -896,6 +1127,7 @@ void main() {
     late List<_ManualTimer> timers;
     late DateTime now;
     late CloudService service;
+    var serviceDisposedManually = false;
 
     Future<void> open({bool android = false}) async {
       db = AppDatabase.open(null);
@@ -904,6 +1136,7 @@ void main() {
       server = FakeCloudServer();
       timers = [];
       now = DateTime.utc(2026, 1, 1);
+      serviceDisposedManually = false;
       db.transaction(() {
         db.setMeta('cloud.library_id', server.libraryId);
         db.setMeta('cloud.enabled', 'on');
@@ -935,7 +1168,9 @@ void main() {
         },
         platformIsAndroid: () => android,
       );
-      addTearDown(service.dispose);
+      addTearDown(() {
+        if (!serviceDisposedManually) service.dispose();
+      });
       await service.start();
     }
 
@@ -1004,21 +1239,27 @@ void main() {
       'a successful head poll does not bypass an active retry deadline',
       () async {
         await open();
-        server.failStatusAtRequest = server.requestCount + 1;
+        server
+          ..failStatusAtRequest = server.requestCount + 1
+          ..failRetryAfter = '45';
         repo.createNote(title: 'edited while offline');
         timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
         await settle();
-        final retry = timers.last;
-        expect(retry.duration, const Duration(seconds: 30));
+        final retry = timers.lastWhere(
+          (t) => t.duration == const Duration(seconds: 45),
+        );
         expect(server.records, isEmpty);
         server.failStatusAtRequest = null;
         final headCalls = server.headCalls;
+        final requests = server.requestCount;
+        now = now.add(const Duration(seconds: 20));
         timers.singleWhere((t) => t.duration == cloudPollVisible).fire();
         await settle();
-        expect(server.headCalls, headCalls + 1);
+        expect(server.headCalls, headCalls);
+        expect(server.requestCount, requests);
         expect(server.records, isEmpty);
         expect(retry.isActive, isTrue);
-        now = now.add(const Duration(seconds: 30));
+        now = now.add(const Duration(seconds: 25));
         retry.fire();
         await settle();
         expect(server.records, hasLength(1));
@@ -1039,8 +1280,10 @@ void main() {
       expect(server.records, isEmpty);
 
       now = now.add(const Duration(seconds: 20));
+      final headCalls = server.headCalls;
       timers.singleWhere((t) => t.duration == cloudPollVisible).fire();
       await settle();
+      expect(server.headCalls, headCalls);
       expect(server.records, isEmpty);
       expect(retry.isActive, isTrue);
 
@@ -1088,6 +1331,66 @@ void main() {
         expect(timers.every((timer) => !timer.isActive), isTrue);
       },
     );
+
+    test('a queued manual rerun waits for a Retry-After returned by the active run', () async {
+      await open(android: true);
+      server
+        ..responseDelay = const Duration(milliseconds: 30)
+        ..failAtRequest = null
+        ..failStatusAtRequest = server.requestCount + 1
+        ..failRetryAfter = '45';
+      final requestsBefore = server.requestCount;
+      repo.createNote(title: 'first queued manual edit');
+      timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+
+      final manual = service.syncNow();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await manual;
+
+      expect(server.requestCount, requestsBefore + 1);
+      expect(server.records, isEmpty);
+      expect(
+        timers.where(
+          (t) => t.duration == const Duration(seconds: 45) && t.isActive,
+        ),
+        hasLength(1),
+      );
+    });
+
+    for (final action in ['stop', 'dispose']) {
+      test('$action cancels retry, debounce, and head timers', () async {
+        await open();
+        server
+          ..failStatusAtRequest = server.requestCount + 1
+          ..failRetryAfter = '45';
+        repo.createNote(title: 'first timer edit');
+        timers.lastWhere((t) => t.duration == cloudSaveDelay).fire();
+        await settle();
+        final retry = timers.singleWhere(
+          (t) => t.duration == const Duration(seconds: 45),
+        );
+        repo.createNote(title: 'pending debounce timer');
+        final debounce = timers.lastWhere((t) => t.duration == cloudSaveDelay);
+        final poll = timers.singleWhere((t) => t.duration == cloudPollVisible);
+        expect(retry.isActive, isTrue);
+        expect(debounce.isActive, isTrue);
+        expect(poll.isActive, isTrue);
+
+        if (action == 'stop') {
+          await service.stop();
+        } else {
+          serviceDisposedManually = true;
+          service.dispose();
+          await settle();
+        }
+
+        expect(retry.isActive, isFalse);
+        expect(debounce.isActive, isFalse);
+        expect(poll.isActive, isFalse);
+        expect(timers.every((timer) => !timer.isActive), isTrue);
+      });
+    }
 
     test('a minimised or backgrounded window polls less often', () async {
       await open();

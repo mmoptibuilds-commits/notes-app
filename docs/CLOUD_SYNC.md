@@ -246,7 +246,8 @@ measured monthly total.
   Written in the same transaction as the cursors.
 * Cursors and state live in `local_meta` (device local, never synced):
   `cloud.library_id`, `cloud.pull_seq`, `cloud.push_seq` (local change counter up
-  to which rows were pushed), `cloud.state`.
+  to which rows were pushed), `cloud.state`, and the persistent
+  `cloud.library_mismatch` re-link marker.
 * Production tokens live in `flutter_secure_storage` (entry
   `notes.cloud.session.v1`), never in SQLite or settings. With `NOTES_DATA_DIR`
   set, that instance stores its session in its own plain-text
@@ -311,8 +312,9 @@ network: the engine runs asynchronously, reads and writes only through
 fails an editor save. Network errors back off (30 s, 2 min, 10 min, 30 min);
 server `Retry-After` delays replace the backoff for that failure. Head polls,
 local-edit debounce, queued follow-up runs and lifecycle resume do not bypass an
-active retry deadline. **Sync now** explicitly clears the deadline and tries
-immediately.
+active retry deadline. Re-link inspection and confirmation also wait for the
+deadline. A queued manual request is dropped if its active run receives a new
+deadline. **Sync now** explicitly clears the deadline and tries immediately.
 
 ### 5.3 Triggers (`CloudService`, a `ChangeNotifier`)
 
@@ -345,7 +347,11 @@ state are per device.
   and uploader still match, the predecessor is revoked or absent, and the
   requesting device is active. The client refreshes the library and confirms
   the transfer before storing the library ID locally. The route changes only
-  the uploader; records, blobs, sequence and cached head remain intact. A ready
+  the uploader; records, blobs, sequence and cached head remain intact. An
+  existing saved library ID must match the uploading target; otherwise the
+  upload is refused and the saved link is preserved. When an upload accepts a
+  previously absent link, it clears `cloud_notes`, `pull_seq` and
+  `push_seq` in the same transaction that stores the new library ID. A ready
   library cannot be taken over.
 * **Join** (every other device): read-only dry run first. Compare
   `GET /manifest` with local rows by `(kind, id, digest)`, check attachment
@@ -355,7 +361,9 @@ state are per device.
   differing, missing attachments). Only an exact match may join; on any mismatch
   nothing is written, both copies stay as they are, and the screen shows the
   report. Joining writes bookkeeping only (`cloud_notes`, cursors), then pulls.
-  An empty device joins by pulling.
+  If the saved link names another library, the new ID and reset of
+  `cloud_notes`, `pull_seq` and `push_seq` happen in one transaction. An empty
+  device joins by pulling.
 
 **Re-link** is separate from join and is offered when the library ID already
 stored on this device no longer matches the account's current library. A
@@ -367,7 +375,9 @@ the library ID and pull cursor, stores bases for exact rows, and preserves the
 push watermark or rewinds it to include verified pending rows. Local pending
 edits are then pushed by normal sync. Any unresolved row, unavailable
 attachment, library change during the check, or local edit during the check
-blocks re-linking without changing the local library.
+blocks re-linking without changing the local library. A Retry-After deadline
+blocks both the inspection and confirmation requests until it expires, and the
+inspection report is rejected if the remote library changes before confirmation.
 
 Blob checks deduplicate hashes and send at most 100 per request for upload,
 join and re-link. Responses are checked for hashes outside the request, overlap

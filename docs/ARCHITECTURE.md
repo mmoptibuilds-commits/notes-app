@@ -130,7 +130,7 @@ holds the applied version.
 
 | Table | Purpose | Key columns |
 |---|---|---|
-| `local_meta` | device-local state, never synced | `device_id`, `hlc_last`, `seq`, `identity_private` (X25519 private key), LAN/cloud cursors and cloud state |
+| `local_meta` | device-local state, never synced | `device_id`, `hlc_last`, `seq`, `identity_private` (X25519 private key), LAN/cloud cursors, cloud state and the persistent re-link marker |
 | `settings` | per-device preferences and small UI/updater state, never synced | `key`, `value` |
 | `folders` | flat folders | `id`, `name` + `name_hlc`, `deleted` + `deleted_hlc`, `local_seq` |
 | `notes` | every note, including deleted-forever tombstones | see 2.2 |
@@ -738,10 +738,13 @@ at most after the first save of a run), performs a Neon backstop at
 start/resume/manual sync and at most hourly, and retries failures after
 30 seconds, 2 minutes, 10 minutes and 30 minutes, or after the server's
 `Retry-After` delay when present. Head polls, local-edit debounce, queued
-follow-up runs and lifecycle resume do not bypass an active retry deadline;
-**Sync now** explicitly clears it and tries immediately. Android pushes waiting
-edits when it is paused, before it stops. A changed library ID stops automatic
-sync and requires a checked, explicitly confirmed re-link. Only one sync
+follow-up runs, lifecycle resume, and re-link inspection or confirmation do
+not bypass an active retry deadline; **Sync now** explicitly clears it and
+tries immediately. An explicit request queued during a sync is discarded if
+that sync receives a new retry deadline. Android pushes waiting edits when it
+is paused, before it stops. A changed library ID stops automatic sync and
+persists a device-local re-link marker so the card remains visible after a
+restart. Only a checked, explicitly confirmed re-link clears it. Only one sync
 runs at once; a request received during a run queues one follow-up. Android
 stops polling when paused and runs foreground-only; Linux runs while open or
 minimized and stops on quit. Active cloud sync suppresses LAN auto-sync; manual
@@ -755,6 +758,10 @@ an interrupted upload belongs to a revoked or absent device, the client uses
 the existing `POST /v1/library/recover-upload` route with the exact library ID,
 sequence and previous uploader ID, then confirms ownership from a fresh library
 read before proceeding. It preserves the upload's records, blobs and sequence.
+An uploading library must match the saved library ID when this device already
+has a link; a mismatch is refused without replacing that link. When a new link
+is accepted, `cloud_notes` and both sync cursors are reset with the new ID in
+one transaction.
 Initial-upload row rejections are isolated and surfaced durably, so valid rows
 continue. Blob checks deduplicate hashes into groups of at most 100 and validate
 partial offsets before resuming. Joining performs a read-only dry run first:
@@ -765,7 +772,9 @@ Mismatch reports counts and does not link or mutate the local library.
 Re-link is offered when the saved library ID differs from the account's current
 library. A read-only inspection checks exact rows, saved cloud bases for pending
 edits, folder references and attachment availability; it reports counts only.
-The explicit confirmation repeats the inspection, then a transaction updates
+Retry deadlines also gate inspection and confirmation, and a cloud change after
+the inspection invalidates its report. The explicit confirmation repeats the
+inspection, then a transaction updates
 the library ID and pull cursor, records bases for exact rows, and retains or
 rewinds the push cursor to replay verified pending edits. Unresolved rows,
 unavailable attachments, or state changes during the check block the operation

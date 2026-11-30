@@ -108,6 +108,53 @@ Round 1 worktree diff: `test/support/fake_cloud_server.dart`,
 `test/sync/cloud/cloud_service_test.dart`, `test/sync/cloud/matrix_join_test.dart`,
 and this handover. No source or Worker files changed.
 
+## Fix round 2
+
+- Task: address the second review of setup/relink/retry safety.
+- Owner: sole writer of this worktree.
+- Branch/worktree: `codex/v133-setup`,
+  `/home/mmoptibuilds/Projects/notes-worktrees/v133-setup`.
+- Base and current `HEAD`: `72722d372ef02506ae0d1333dbef237b27ae46c3`.
+- Candidate commit SHA: none; the brief prohibits Git add/commit.
+- Scope changed: `lib/sync/cloud/cloud_service.dart`,
+  `test/sync/cloud/cloud_service_test.dart`,
+  `test/sync/cloud/matrix_join_test.dart`,
+  `test/sync/cloud/http_cloud_api_test.dart`, `docs/CLOUD_SYNC.md`,
+  `docs/ARCHITECTURE.md`, and this handover. No Worker or UI files changed.
+
+| Review finding | Assessment | Fix or existing behavior | Regression evidence |
+|---|---|---|---|
+| Uploading library may differ from the saved link | Real | Refuse a different target, restore the prior phase, and persist mismatch state. Do not overwrite a stale link during interrupted-upload resume. For an accepted new link with no saved ID, clear `cloud_notes`, `pull_seq` and `push_seq` in the same transaction as the new ID. | Upload-to-different-library, interrupted-resume, and orphaned-base reset cases in `cloud_service_test.dart`. |
+| Head poll ignores active Retry-After | Real | `_pollHead()` now returns before making a request while its deadline is active. | Test counts head and total requests during a 45-second Retry-After window. |
+| Relink inspection is ungated and relink can clear a fresh deadline | Real | Gate both public actions; retain server Retry-After from inspection/confirmation and return the remaining delay without further requests. | Separate inspection and confirmation Retry-After cases in `matrix_join_test.dart`. |
+| Queued manual rerun ignores a deadline received by the active run | Real | Drop the queued follow-up when the active run creates a future retry deadline. | A delayed active request receives Retry-After while `Sync now` is queued; no second request is sent. |
+| Manual sync can run after a library-mismatch stop | Real | `_runSync()` now gates on mismatch state, including manual calls. | Head-mismatch test calls `syncNow()` and asserts the server request count is unchanged. |
+| Mismatch disappears on process restart | Real | Persist `cloud.library_mismatch` in device-local metadata, restore it on start, and clear it after a successful link/sync flow. | Restart test confirms the relink state returns without another cloud request. |
+| Join writes link state in three transactions and keeps stale bases/cursors | Real | Store the new link, phase, enabled state, mismatch marker and stale-link resets atomically. Reset `cloud_notes`, `pull_seq` and `push_seq` when the ID changes. | Join with a stale link and injected first-pull Retry-After leaves the new ID with zero cursors and no stale bases. |
+| Relink accepts a report after remote data changes | Existing protection; missing test | Confirmation already re-inspects and compares library ID/sequence before writing. No implementation change was needed. | New test changes a remote row after inspection; relink rejects it and the local database remains byte-stable. |
+| Active previous uploader returns Worker 409 | Existing mapping; missing scenario test | `HttpCloudApi` already maps a 409 `{error: "library"}` response to `CloudErrorKind.libraryMismatch`. No implementation change was needed. | Loopback HTTP test keeps the previous uploader active and verifies the 409 mapping and unchanged upload owner. |
+| Retry/debounce/poll timers after stop and dispose | Existing cancellation; missing coverage | `stop()` already cancels all three; `dispose()` calls `stop()`. No implementation change was needed. | Timer-factory tests assert all timer handles inactive after each path. |
+
+### Verification
+
+The installed Flutter SDK path is read-only to this process. Its first launch
+failed while trying to write `bin/cache/engine.stamp` and `engine.realm`; checks
+then used the writable copy at `/tmp/notes-flutter-sdk`, with the installed
+`/home/mmoptibuilds/development/flutter/bin` also on `PATH`.
+
+| Command | Result |
+|---|---|
+| `flutter test --no-pub test/sync/cloud/cloud_service_test.dart test/sync/cloud/matrix_join_test.dart test/sync/cloud/http_cloud_api_test.dart` | Passed: 64 tests (final run after cleanup). |
+| `flutter test --no-pub` | Passed once: 1,800 passed, 7 skipped. One skip reported no release build output. |
+| `dart format lib test tool` | Passed: 255 files checked; 4 changed on first run, 0 changed on final run. |
+| `flutter analyze --no-pub` | Passed: `No issues found!` after removing one redundant null check. |
+| `git diff --check` | Passed after all edits. |
+
+No live Worker or production backend was used. There are no remaining code
+issues known from this review. The full suite ran before the final redundant
+null-check cleanup; after that equivalent cleanup, the focused cloud files and
+analyzer both passed. No files were staged or committed.
+
 ## Risks and next steps
 
 - The full suite passed; manual narrow/wide, theme, keyboard and accessibility

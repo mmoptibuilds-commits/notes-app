@@ -167,6 +167,45 @@ void main() {
     },
   );
 
+  test(
+    'an active previous uploader maps recovery 409 to library mismatch',
+    () async {
+      final server = FakeCloudServer(deviceId: 'new-device')
+        ..libraryId = 'library-id'
+        ..state = 'uploading'
+        ..uploaderDeviceId = 'old-device'
+        ..seq = 7
+        ..activeDeviceIds.add('old-device');
+      final url = await server.startHttpServer();
+      addTearDown(server.closeHttpServer);
+      final sessions = MemoryCloudSessionStore()
+        ..session = const CloudSession(
+          deviceId: 'new-device',
+          access: 'test-access',
+          accessExp: 9999999999,
+          refresh: 'test-refresh',
+        );
+      final api = HttpCloudApi(baseUrl: url, sessions: sessions);
+      addTearDown(api.close);
+
+      await expectLater(
+        api.recoverUpload('library-id', 7, 'old-device'),
+        throwsA(
+          isA<CloudApiException>()
+              .having((e) => e.kind, 'kind', CloudErrorKind.libraryMismatch)
+              .having(
+                (e) => e.message,
+                'message',
+                contains('linked cloud library has changed'),
+              ),
+        ),
+      );
+      expect(server.recoveryCalls, [('library-id', 7, 'old-device')]);
+      expect(server.uploaderDeviceId, 'old-device');
+      expect(server.state, 'uploading');
+    },
+  );
+
   test('an authenticated POST with a body carries its bearer header', () async {
     // Regression: the authorization header used to be set after the body was
     // written, which fails with "HTTP headers are not mutable" on a real server.

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:notes/doc/delta_text.dart';
 import 'package:notes/platform/bootstrap.dart';
@@ -51,7 +52,12 @@ void main() {
         // ignore: invalid_use_of_protected_member
         session.notifyListeners();
         await tester.pump();
-        expect(find.text('Not saved yet, retrying…'), findsOneWidget);
+        final warning = find.text('Not saved yet, retrying…');
+        expect(warning, findsOneWidget);
+        expect(
+          tester.renderObject<RenderParagraph>(warning).didExceedMaxLines,
+          isFalse,
+        );
         expect(tester.takeException(), isNull, reason: 'failed status');
       });
 

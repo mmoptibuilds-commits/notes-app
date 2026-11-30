@@ -12,6 +12,7 @@ import 'package:notes/data/editor_draft.dart';
 import 'package:notes/doc/checklist_projection.dart';
 import 'package:notes/platform/bootstrap.dart';
 import 'package:notes/ui/editor/editor_screen.dart';
+import 'package:notes/ui/editor/editor_toolbar.dart';
 import 'package:notes/ui/material.dart';
 import 'package:notes/ui/theme/app_theme.dart';
 
@@ -43,6 +44,7 @@ Future<void> pumpEditor(
   PendingEditorDraft? recoveredDraft,
   Size size = const Size(412, 915),
   double textScale = 1,
+  bool embedded = false,
 }) async {
   await setWindow(tester, size);
   await tester.pumpWidget(
@@ -54,14 +56,18 @@ Future<void> pumpEditor(
           debugShowCheckedModeBanner: false,
           theme: buildTheme(s.settings),
           home: Builder(
-            builder: (context) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: EditorScreen(
+            builder: (context) {
+              final editor = EditorScreen(
                 noteId: noteId,
                 recoveredDraft: recoveredDraft,
-              ),
-            ),
+                embedded: embedded,
+              );
+              return MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: TextScaler.linear(textScale)),
+                child: embedded ? Scaffold(body: editor) : editor,
+              );
+            },
           ),
         ),
       ),
@@ -343,7 +349,12 @@ void main() {
       expect(quill.document.toDelta().toList().first.attributes, {
         'bold': true,
       });
-      await tester.tap(find.byTooltip('Undo'));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(EditorToolbar),
+          matching: find.byTooltip('Undo'),
+        ),
+      );
       await tester.pump();
       expect(quill.document.toDelta().toList().first.attributes, isNull);
       s.settings.toolbar = [ToolbarItem.link, ToolbarItem.bold];
@@ -353,6 +364,281 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  for (final (platform, size, theme, embedded) in [
+    (TargetPlatform.android, const Size(320, 640), AppTheme.amoled, false),
+    (TargetPlatform.android, const Size(640, 320), AppTheme.light, false),
+    (TargetPlatform.linux, const Size(720, 520), AppTheme.charcoal, true),
+  ]) {
+    testWidgets('top-bar history works at ${size.width} on ${platform.name}', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final s = AppServices.inMemory();
+      addTearDown(s.close);
+      s.settings.theme = theme;
+      s.settings.toolbar = [ToolbarItem.bold];
+      final note = s.notes.createNote(title: 'History');
+      await pumpEditor(
+        tester,
+        s,
+        noteId: note.id,
+        size: size,
+        embedded: embedded,
+        textScale: 2,
+      );
+      final editor = tester.widget<QuillEditor>(find.byType(QuillEditor));
+      final quill = editor.controller;
+      final undo = find.widgetWithIcon(IconButton, Icons.undo_rounded);
+      final redo = find.widgetWithIcon(IconButton, Icons.redo_rounded);
+
+      void expectHistory({required bool canUndo, required bool canRedo}) {
+        expect(tester.widget<IconButton>(undo).onPressed != null, canUndo);
+        expect(tester.widget<IconButton>(redo).onPressed != null, canRedo);
+      }
+
+      expectHistory(canUndo: false, canRedo: false);
+      if (platform == TargetPlatform.android) {
+        for (final button in [undo, redo]) {
+          expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(48));
+        }
+      }
+      await tester.tap(find.byType(QuillEditor));
+      await tester.pump();
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: 'typed text\n',
+          selection: TextSelection.collapsed(offset: 10),
+        ),
+      );
+      await tester.pump();
+      expect(quill.document.toPlainText(), 'typed text\n');
+      expectHistory(canUndo: true, canRedo: false);
+
+      await tester.tap(undo);
+      await tester.pump();
+      expect(quill.document.toPlainText(), '\n');
+      expect(quill.selection, const TextSelection.collapsed(offset: 0));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expectHistory(canUndo: false, canRedo: true);
+
+      await tester.tap(redo);
+      await tester.pump();
+      expect(quill.document.toPlainText(), 'typed text\n');
+      expect(quill.selection, const TextSelection.collapsed(offset: 10));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expectHistory(canUndo: true, canRedo: false);
+
+      await tester.tap(find.byType(TextField));
+      await tester.pump();
+      final title = tester.widget<TextField>(find.byType(TextField));
+      final titleSelection = title.controller!.selection;
+      await tester.tap(undo);
+      await tester.pump();
+      expect(title.focusNode!.hasFocus, isTrue);
+      expect(title.controller!.selection, titleSelection);
+      expectHistory(canUndo: false, canRedo: true);
+      await tester.tap(redo);
+      await tester.pump();
+      expect(title.focusNode!.hasFocus, isTrue);
+      editor.focusNode.requestFocus();
+      await tester.pump();
+      expect(editor.focusNode.hasFocus, isTrue);
+
+      await pressControlKey(tester, LogicalKeyboardKey.keyZ);
+      await tester.pump();
+      expectHistory(canUndo: false, canRedo: true);
+      await pressControlKey(tester, LogicalKeyboardKey.keyY);
+      await tester.pump();
+      expectHistory(canUndo: true, canRedo: false);
+      expect(quill.document.toPlainText(), 'typed text\n');
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  Future<void> typeInBody(WidgetTester tester, String text) async {
+    tester.testTextInput.updateEditingValue(
+      TextEditingValue(
+        text: '$text\n',
+        selection: TextSelection.collapsed(offset: text.length),
+      ),
+    );
+    await tester.pump();
+  }
+
+  for (final (syntax, converted, attribute) in [
+    ('# ', '\n', Attribute.h1),
+    ('## ', '\n', Attribute.h2),
+    ('### ', '\n', Attribute.h3),
+    ('- ', '\n', Attribute.ul),
+    ('1. ', '\n', Attribute.ol),
+    ('*italic*', 'italic', Attribute.italic),
+    ('~strike~', 'strike', Attribute.strikeThrough),
+    ('`code`', 'code', Attribute.inlineCode),
+    ('**bold**', 'bold', Attribute.bold),
+    (' __bold__', 'bold', Attribute.bold),
+  ]) {
+    final platform = syntax == '# '
+        ? TargetPlatform.android
+        : TargetPlatform.linux;
+    final prefix = syntax.substring(0, syntax.length - 1);
+    final trigger = syntax[syntax.length - 1];
+    final key = switch (trigger) {
+      ' ' => LogicalKeyboardKey.space,
+      '*' => LogicalKeyboardKey.digit8,
+      '_' => LogicalKeyboardKey.minus,
+      _ => LogicalKeyboardKey.backquote,
+    };
+    final expected = Delta()
+      ..insert(syntax.startsWith(' ') ? ' ' : '')
+      ..insert(converted, attribute.toJson())
+      ..insert(attribute.isInline ? '\n' : '');
+    testWidgets(
+      'Markdown typing converts and undoes "$prefix" on ${platform.name}',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final s = AppServices.inMemory();
+        addTearDown(s.close);
+        final note = s.notes.createNote(title: 'Shortcut');
+        await pumpEditor(tester, s, noteId: note.id);
+        final editor = tester.widget<QuillEditor>(find.byType(QuillEditor));
+        final quill = editor.controller;
+        await tester.tap(find.byType(QuillEditor));
+        await tester.pump();
+        await typeInBody(tester, prefix);
+        expect(quill.document.toPlainText(), '$prefix\n');
+
+        await tester.sendKeyDownEvent(key, character: trigger);
+        await tester.sendKeyUpEvent(key);
+        await tester.pump();
+        expect(quill.document.toDelta(), expected);
+        expect(editor.focusNode.hasFocus, isTrue);
+
+        await pressControlKey(tester, LogicalKeyboardKey.keyZ);
+        await tester.pump();
+        expect(quill.document.toDelta(), Delta()..insert('$prefix\n'));
+        expect(quill.selection, TextSelection.collapsed(offset: prefix.length));
+
+        await pressControlKey(tester, LogicalKeyboardKey.keyY);
+        await tester.pump();
+        expect(quill.document.toDelta(), expected);
+
+        if (prefix == '#') {
+          await typeInBody(tester, 'Saved heading');
+          await pressControlKey(tester, LogicalKeyboardKey.keyS);
+          await tester.pump(const Duration(seconds: 1));
+          expect(s.notes.getNote(note.id)!.preview, 'Saved heading');
+          await tester.pumpWidget(const SizedBox());
+          await pumpEditor(tester, s, noteId: note.id);
+          final reopened = tester
+              .widget<QuillEditor>(find.byType(QuillEditor))
+              .controller;
+          expect(
+            reopened.document.toDelta(),
+            Delta()
+              ..insert('Saved heading')
+              ..insert('\n', {'header': 1}),
+          );
+        }
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  testWidgets('Markdown typing stays in the editable note body', (
+    tester,
+  ) async {
+    final s = AppServices.inMemory();
+    addTearDown(s.close);
+    final note = s.notes.createNote(
+      body: jsonEncode((Delta()..insert('#\n')).toJson()),
+    );
+    s.settings.toolbar = [ToolbarItem.link];
+    await pumpEditor(tester, s, noteId: note.id);
+    final quill = tester
+        .widget<QuillEditor>(find.byType(QuillEditor))
+        .controller;
+
+    final title = find.byType(TextField);
+    await tester.enterText(title, '# ');
+    expect(tester.widget<TextField>(title).controller!.text, '# ');
+    await tester.pump(const Duration(seconds: 1));
+    expect(quill.document.toDelta(), Delta()..insert('#\n'));
+
+    await tester.tap(find.byType(QuillEditor));
+    await tester.pump();
+    await typeInBody(tester, '#');
+    await tester.tap(find.byTooltip('Link'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space, character: ' ');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    expect(quill.document.toDelta(), Delta()..insert('#\n'));
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(QuillEditor));
+    quill.updateSelection(
+      const TextSelection.collapsed(offset: 0),
+      ChangeSource.local,
+    );
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space, character: ' ');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    expect(quill.document.toDelta(), Delta()..insert('#\n'));
+
+    await tester.pumpWidget(const SizedBox());
+    s.notes.trash([note.id]);
+    await pumpEditor(tester, s, noteId: note.id);
+    final readOnlyEditor = tester.widget<QuillEditor>(find.byType(QuillEditor));
+    readOnlyEditor.focusNode.requestFocus();
+    readOnlyEditor.controller.moveCursorToEnd();
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space, character: ' ');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    expect(
+      readOnlyEditor.controller.document.toDelta(),
+      Delta()..insert('#\n'),
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Markdown typing leaves code and selected text alone', (
+    tester,
+  ) async {
+    final s = AppServices.inMemory();
+    addTearDown(s.close);
+    final body = Delta()
+      ..insert('*literal')
+      ..insert('\n', {'code-block': true})
+      ..insert('*selected\n');
+    final note = s.notes.createNote(body: jsonEncode(body.toJson()));
+    await pumpEditor(tester, s, noteId: note.id);
+    final editor = tester.widget<QuillEditor>(find.byType(QuillEditor));
+    editor.focusNode.requestFocus();
+    await tester.pump();
+
+    for (final selection in [
+      const TextSelection.collapsed(offset: 8),
+      const TextSelection(baseOffset: 10, extentOffset: 18),
+    ]) {
+      editor.controller.updateSelection(selection, ChangeSource.local);
+      await tester.pump();
+      final handled = await tester.sendKeyDownEvent(
+        LogicalKeyboardKey.digit8,
+        character: '*',
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.digit8);
+      expect(handled, isFalse);
+      expect(editor.controller.document.toDelta(), body);
+      expect(editor.controller.selection, selection);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('a note in Trash is read-only with restore and delete-forever', (
     tester,

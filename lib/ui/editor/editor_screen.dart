@@ -14,16 +14,19 @@ import 'package:flutter_quill/src/editor/raw_editor/keyboard_shortcuts/editor_ke
     show HideSelectionToolbarIntent;
 
 import '../../app.dart';
+import '../../data/app_settings.dart' show ToolbarItem;
 import '../../platform/bootstrap.dart';
 import '../material.dart';
 import '../shortcuts/shortcut_defs.dart';
 import '../shortcuts/shortcut_guards.dart';
 import '../theme/app_theme.dart';
+import '../toolbar_item_info.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/touch.dart';
 import '../../doc/checklist_projection.dart' show bodyFromDelta;
 import '../../doc/markdown.dart';
 import 'completed_section.dart';
+import 'editor_markdown_shortcuts.dart';
 import 'editor_session.dart';
 import 'editor_style.dart';
 import 'editor_toolbar.dart';
@@ -409,8 +412,9 @@ class _EditorScreenState extends State<EditorScreen>
 
   // ------------------------------------------------------------ build
 
-  /// Copy, pin and the overflow menu: the same in the route and the pane.
+  /// Note actions shared by the route and the pane.
   List<Widget> _actions(AppServices app, AppPalette p, ButtonStyle? tap) => [
+    _historyActions(tap?.copyWith(visualDensity: VisualDensity.standard)),
     IconButton(
       tooltip: 'Copy note',
       style: tap,
@@ -481,26 +485,74 @@ class _EditorScreenState extends State<EditorScreen>
     ),
   ];
 
-  Widget _statusText(AppPalette p) => ListenableBuilder(
+  Widget _historyActions(ButtonStyle? style) => ListenableBuilder(
+    listenable: Listenable.merge([session, session.quill]),
+    builder: (context, _) {
+      final controller = session.quill;
+      return TextFieldTapRegion(
+        child: ExcludeFocus(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                tooltip: ToolbarItem.undo.label,
+                icon: Icon(ToolbarItem.undo.icon),
+                style: style,
+                onPressed: !session.readOnly && controller.hasUndo
+                    ? () => _applyHistory(controller.undo)
+                    : null,
+              ),
+              IconButton(
+                tooltip: ToolbarItem.redo.label,
+                icon: Icon(ToolbarItem.redo.icon),
+                style: style,
+                onPressed: !session.readOnly && controller.hasRedo
+                    ? () => _applyHistory(controller.redo)
+                    : null,
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
+  void _applyHistory(VoidCallback action) {
+    final controller = session.quill;
+    final skipKeyboard =
+        !_editorFocus.hasFocus && !controller.skipRequestKeyboard;
+    // Quill requests the keyboard on history changes even if the title or
+    // another control currently has focus.
+    if (skipKeyboard) controller.skipRequestKeyboard = true;
+    try {
+      action();
+    } finally {
+      if (skipKeyboard) controller.skipRequestKeyboard = false;
+    }
+  }
+
+  Widget _saveWarning(AppPalette p) => ListenableBuilder(
     listenable: session,
     builder: (context, _) =>
         session.status == SaveStatus.failed && !session.recoveryDraftUnavailable
-        ? Text(
-            session.recoveryCopySaved
-                ? session.recoveryCopyCurrent
-                      ? session.recoveryCopyIsPlainTextFallback
-                            ? 'Latest text is kept in recovery. Check formatting and images after recovery.'
-                            : 'Not saved yet. An encrypted recovery copy is stored on this device.'
-                      : 'Not saved. The latest edit could not be added to its recovery copy.'
-                : session.recoverySaveError != null
-                ? 'Not saved. Notes could not store a recovery copy.'
-                : 'Not saved yet, retrying…',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            // Two lines at most must fit the 52 dp bar.
-            textScaler: MediaQuery.textScalerOf(context)
-                .clamp(maxScaleFactor: 1.3),
-            style: TextStyle(color: p.danger, fontSize: 13),
+        ? Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Text(
+              session.recoveryCopySaved
+                  ? session.recoveryCopyCurrent
+                        ? session.recoveryCopyIsPlainTextFallback
+                              ? 'Latest text is kept in recovery. Check formatting and images after recovery.'
+                              : 'Not saved yet. An encrypted recovery copy is stored on this device.'
+                        : 'Not saved. The latest edit could not be added to its recovery copy.'
+                  : session.recoverySaveError != null
+                  ? 'Not saved. Notes could not store a recovery copy.'
+                  : 'Not saved yet, retrying…',
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              textScaler: MediaQuery.textScalerOf(context)
+                  .clamp(maxScaleFactor: 1.3),
+              style: TextStyle(color: p.danger, fontSize: 13),
+            ),
           )
         : const SizedBox.shrink(),
   );
@@ -565,6 +617,7 @@ class _EditorScreenState extends State<EditorScreen>
             return const SizedBox.shrink();
           },
         ),
+        _saveWarning(p),
         if (wide) toolbar,
         Expanded(child: _page(context, app, isNew)),
         if (!wide) toolbar,
@@ -595,7 +648,7 @@ class _EditorScreenState extends State<EditorScreen>
                       icon: const Icon(Icons.close_rounded),
                       onPressed: _leave,
                     ),
-                    Expanded(child: _statusText(p)),
+                    const Spacer(),
                     ..._actions(app, p, tap),
                     const SizedBox(width: 8),
                   ],
@@ -618,7 +671,6 @@ class _EditorScreenState extends State<EditorScreen>
             icon: const Icon(Icons.arrow_back_rounded),
             onPressed: () => Navigator.of(context).maybePop(),
           ),
-          title: _statusText(p),
           actions: _actions(app, p, tap),
         ),
         body: body,
@@ -716,6 +768,17 @@ class _EditorScreenState extends State<EditorScreen>
                       embedBuilders: [_images!],
                       unknownEmbedBuilder: const UnknownEmbedBuilder(),
                       requestKeyboardFocusOnCheckListChanged: false,
+                      // Quill 11.6 pins these experimental hooks. Dispatch stays
+                      // in the editor, with tests covering input and Undo.
+                      // ignore: experimental_member_use
+                      characterShortcutEvents: editorMarkdownCharacterShortcuts,
+                      // ignore: experimental_member_use
+                      spaceShortcutEvents: editorMarkdownSpaceShortcuts,
+                      // ignore: experimental_member_use
+                      onKeyPressed: (_, _) =>
+                          currentShortcutFocus(context).routeAccepts
+                          ? null
+                          : KeyEventResult.ignored,
                       // Quill binds Escape itself (to hide a selection toolbar)
                       // and consumes it whenever the caret is valid, so the
                       // screen's own Escape handler would never run. Its

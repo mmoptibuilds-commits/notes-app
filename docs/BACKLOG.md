@@ -1,6 +1,6 @@
 # Backlog
 
-Planning register. v1.3.2 is distributed. Later entries remain proposals unless separately approved. Product requirements: [REQUIREMENTS.md](REQUIREMENTS.md). Candidate release scopes: [ROADMAP.md](ROADMAP.md). Current preparation completed in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). Stable baseline v1.3.2, build 20261128. Planning base `e4c1769804f4bd8891638b1ad288122da36c10ea`.
+Planning register. v1.3.2 is distributed; the v1.3.3 cloud reliability candidate is prepared. Later entries remain proposals unless separately approved. Product requirements: [REQUIREMENTS.md](REQUIREMENTS.md). Candidate release scopes: [ROADMAP.md](ROADMAP.md). Current preparation completed in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8). Stable baseline v1.3.2, build 20261128. Planning base `e4c1769804f4bd8891638b1ad288122da36c10ea`.
 
 The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 remain stable. Audit rows overlap feature rows and are not additional independent implementation tasks. Evidence references came from the prior inventory; line numbers can drift, and reported bugs must be checked against the current tree. A proposed target is not a commitment. Use ready, in progress, blocked, in review and done only when a task has been explicitly authorized or evidence supports the status. Record owner, branch, base/head SHA and acceptance evidence in the linked issue or task handover; unassigned rows have no worker or branch yet.
 
@@ -13,7 +13,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | --- | --- | --- | --- | --- | --- |
 | H001 | Autosave gives up silently after 2000 failed tries | 1.3.2 | done in v1.3.2 | Encrypted recovery rows, library review, restart recovery, and continued capped-backoff retries until durable are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
 | H002 | dispose() can skip its own cleanup | 1.3.2 | done in v1.3.2 | Serialization failure and disposal cleanup are covered in `docs/handovers/v1.3.2.md`. | `test/ui/editor/editor_session_test.dart` |
-| H003 | Empty Trash leaves image bytes in the database | 1.3.3 | proposed | A18: safe local/cloud cleanup must account for retained history, pending changes and other devices; defer destructive cleanup until proven. | lib/data/note_repository.dart:327-336 (purge keeps attachments), 339-350 (emptyTrash), 506-514 (collectUnusedAttachments), 604-611 (links rebuilt on save); test/data/note_repository_test.dart:307-309 (only callers); lib/data/migrations.dart:98-104 (attachments table) |
+| H003 | Empty Trash leaves image bytes in the database | Later | deferred | A18: destructive cleanup remains deferred because no safe predicate accounts for retained history, pending changes and other devices. | lib/data/note_repository.dart:327-336 (purge keeps attachments), 339-350 (emptyTrash), 506-514 (collectUnusedAttachments), 604-611 (links rebuilt on save); test/data/note_repository_test.dart:307-309 (only callers); lib/data/migrations.dart:98-104 (attachments table) |
 | H004 | Undo history is wiped when a checklist item moves | 1.4.0 | proposed | Undo and redo must include checklist toggles and completed-section moves. | lib/ui/editor/editor_session.dart:172-186 (_extract and _applyProjectionChange; history cleared at 185); docs/ARCHITECTURE.md:965 (documented limit) |
 | H005 | Very long notes lay out every block up front | Validate / conditional | validate | Measure a long note on a device first (see the benchmark row). Build the lazy path only if the numbers justify it. | docs/ARCHITECTURE.md:947-950 (documented limit) |
 | H006 | The library re-reads everything on each change | Validate / conditional | validate | Measure a large library first, then reload only the rows that changed. | lib/ui/library/library_controller.dart:192-231 (reload), called from lines 44, 131, 141, 147, 171 and 185 |
@@ -185,19 +185,19 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | A04 | Editor disposal cleanup | High 1.3.2 | done in v1.3.2 | Cleanup runs after serialization failure; see root handover. |
 | A05 | Linux archive path validation | Critical 1.3.2 | fix shipped; original report open; [#9](https://github.com/mmoptibuilds-commits/notes-app/issues/9) | Jammy and Noble mawk reproduce the parser failure; both accept the valid fixture and reject hostile fixtures with the fix. |
 | A06 | LAN quarantine deletion | Critical 1.3.2 | done in v1.3.2 | Cloud quarantine limits now preserve unrelated LAN entries and retry unreadable pages; see S4 worker evidence. |
-| A07 | Cloud page of 51 | Critical 1.3.3 | validate / proposed | Server pagination can produce more=true at head; add boundary regression. |
-| A08 | Attachment download >192 KiB | Critical 1.3.3 | validate / proposed | Chunk completion mismatch can stop after first chunk. |
-| A09 | More than 100 hashes | High 1.3.3 | validate / proposed | Batch attachment hash checks for initial upload and join. |
-| A10 | Interrupted initial upload | High 1.3.3 | validate / proposed | Recover safely after reinstall/sign-out or lost uploader identity. |
-| A11 | Legacy note identifiers | High 1.3.3 | validate / proposed | Validate compatibility and preserve existing references. |
-| A12 | Request body size | High 1.3.3 | validate / proposed | Measure serialized payload instead of underestimating overhead. |
-| A13 | Conflict row blocks uploads | High 1.3.3 | validate / proposed | Quarantine safely and continue; never discard unresolved data. |
-| A14 | Library re-link | High 1.3.3 | validate / proposed | Provide explicit recovery without wiping local data. |
-| A15 | Retry backoff bypass | High 1.3.3 | validate / proposed | Respect retry delays and avoid needless compute. |
-| A16 | Oversized row blocks cursor | Medium 1.3.3 | validate / proposed | Record blocked row in recoverable retry state; continue valid changes. |
-| A17 | All image bytes read on sync | Medium 1.3.3 | validate / proposed | Query metadata before loading only needed bytes. |
-| A18 | Orphaned attachments | Medium 1.3.3 | validate / proposed | Safe garbage collection with revision and sync reference checks. |
-| A19 | Quadratic blob appends | Medium 1.3.3 | validate / proposed | Benchmark, then evaluate object storage or chunking. |
+| A07 | Cloud page of 51 | Critical 1.3.3 | done in v1.3.3 | Worker pagination preserves continuation at the head; boundary coverage includes 49/50/51 and gaps. See `docs/handovers/v133-worker.md`. |
+| A08 | Attachment download >192 KiB | Critical 1.3.3 | done in v1.3.3 | Blob range completion is reported correctly, including final partial ranges. See `docs/handovers/v133-worker.md`. |
+| A09 | More than 100 hashes | High 1.3.3 | done in v1.3.3 | Attachment checks are deduplicated and batched at 100 for upload, join and relink. See `docs/handovers/v133-setup.md`. |
+| A10 | Interrupted initial upload | High 1.3.3 | done in v1.3.3 | Upload ownership can recover safely after the previous uploader is revoked or absent, preserving existing data and sequence. See `docs/handovers/v133-upload-recovery-worker.md` and `docs/handovers/v133-setup.md`. |
+| A11 | Legacy note identifiers | High 1.3.3 | done in v1.3.3 | Non-v1 cloud identifiers and references are retained locally and surfaced rather than rewritten or sent. See `docs/handovers/v133-engine.md`. |
+| A12 | Request body size | High 1.3.3 | done in v1.3.3 | Push batches measure exact UTF-8 request size and split or defer rows safely. See `docs/handovers/v133-engine.md`. |
+| A13 | Conflict row blocks uploads | High 1.3.3 | done in v1.3.3 | Conflicting rows are isolated and retained while unrelated valid changes progress. See `docs/handovers/v133-engine.md`. |
+| A14 | Library re-link | High 1.3.3 | done in v1.3.3 | Relink requires explicit confirmation and preserves pending edits, saved bases and drafts. See `docs/handovers/v133-setup.md`. |
+| A15 | Retry backoff bypass | High 1.3.3 | done in v1.3.3 | Automatic triggers respect retry deadlines and server `Retry-After`; manual sync clears the deadline. See `docs/handovers/v133-setup.md`. |
+| A16 | Oversized row blocks cursor | Medium 1.3.3 | done in v1.3.3 | Oversized rows remain durably recorded and hold the push cursor while valid changes advance. See `docs/handovers/v133-engine.md`. |
+| A17 | All image bytes read on sync | Medium 1.3.3 | done in v1.3.3 | Sync reads attachment metadata first and loads bytes only for missing or partial uploads. See `docs/handovers/v133-engine.md`. |
+| A18 | Orphaned attachments | Medium | deferred | No safe cleanup predicate accounts for retained history, pending changes and other devices; destructive cleanup stays deferred. |
+| A19 | Quadratic blob appends | Medium | not needed | The v1.3.3 handover found no need for a storage change; retain current storage pending evidence otherwise. |
 | A20 | Worker CI missing / duplicate tests | Engineering Prep | done (PR #8) | Add server tests, remove duplicated Flutter runs and enforce lockfile. |
 | A21 | Backup and transfer memory | Measure first 1.9.0 / 2.0.0 | validate / proposed | Measure large libraries, imports and exports before streaming changes. LAN-only work superseded. |
 | A22 | Private Quill imports / stale docs | Engineering 1.4.0 / Prep | validate / proposed | Use stable public API where practical; avoid unrelated refactor. |

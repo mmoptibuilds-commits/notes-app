@@ -2,6 +2,21 @@
 
 All notable changes to Notes are recorded here.
 
+## [1.3.3] - 2026-12-01
+
+### Fixed
+
+- Cloud sync now handles paginated change feeds and large attachment downloads
+  correctly, including final partial ranges.
+- Cloud uploads measure request sizes, batch attachment checks, and isolate
+  invalid or conflicting rows so unrelated changes can continue safely.
+- Interrupted first uploads can recover ownership after the previous uploader
+  is gone. Library relinking requires review and confirmation while preserving
+  pending edits and drafts.
+- Automatic sync respects retry deadlines and server `Retry-After` delays.
+  Legacy identifiers and unavailable attachment data are surfaced without
+  silently rewriting or dropping local content.
+
 ## [1.3.2] - 2026-11-28
 
 ### Added

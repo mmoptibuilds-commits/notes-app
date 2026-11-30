@@ -95,6 +95,35 @@ const env: Env = {
   COORDINATOR: fakeNs,
   DB: database,
 };
+const isolatedFixture = async () => {
+  await pg.exec("DELETE FROM records; DELETE FROM blobs; DELETE FROM library; DELETE FROM devices");
+  await pg.query("INSERT INTO devices(id,name,refresh_hash) VALUES($1,'synthetic','hash')", [id]);
+  await pg.query(
+    "INSERT INTO library(id,state,uploader_device_id) VALUES($1,'ready',$1)",
+    [id],
+  );
+  const token = await accessToken(secret, id, Math.floor(Date.now() / 1000) + 60);
+  return {
+    pg,
+    env,
+    token,
+    clean: async () =>
+      pg.exec("DELETE FROM records; DELETE FROM blobs; DELETE FROM library; DELETE FROM devices"),
+  };
+};
+
+const seedRecords = async (localPg: PGlite, count: number, bodyLength = 32) => {
+  await localPg.query("DELETE FROM records");
+  await localPg.query("UPDATE library SET seq=$1", [count]);
+  for (let seq = 1; seq <= count; seq++) {
+    const noteId = `00000000-0000-4000-8000-${seq.toString().padStart(12, "0")}`;
+    await localPg.query(
+      "INSERT INTO records(kind,id,rev,seq,digest,row) VALUES('note',$1,1,$2,$3,$4::jsonb)",
+      [noteId, seq, digest, JSON.stringify({ body: "x".repeat(bodyLength), seq })],
+    );
+  }
+};
+
 const request = (path: string, method = "GET", body?: unknown, token?: string) =>
   new Request("https://worker.example.invalid" + path, {
     method,
@@ -761,6 +790,251 @@ describe("request boundary", () => {
     ).catch(() => "");
     if (built) expect(built).not.toContain("/v1/test/");
   });
+});
+
+describe("v1 change page contract", () => {
+  it.each([
+    { total: 49, limit: 50 },
+    { total: 50, limit: 50 },
+    { total: 51, limit: 50 },
+    { total: 100, limit: 100 },
+    { total: 101, limit: 100 },
+  ])("returns at most $limit rows from $total changes and resumes exactly", async ({
+    total,
+    limit,
+  }) => {
+    const fixture = await isolatedFixture();
+    try {
+      await seedRecords(fixture.pg, total);
+      const response = await worker.fetch(
+        request(`/v1/changes?since=0&limit=${limit}`, "GET", undefined, fixture.token),
+        fixture.env,
+      );
+      expect(response.status).toBe(200);
+      const page = (await response.json()) as any;
+      expect(Object.keys(page).sort()).toEqual(["head", "libraryId", "more", "next", "rows"]);
+      expect(page.libraryId).toBe(id);
+      expect(page.head).toBe(total);
+      expect(page.rows.map((row: any) => row.seq)).toEqual(
+        Array.from({ length: Math.min(total, limit) }, (_, index) => index + 1),
+      );
+      expect(page.rows.length).toBeLessThanOrEqual(limit);
+      expect(page.next).toBe(Math.min(total, limit));
+      expect(page.more).toBe(total > limit);
+      expect(Object.keys(page.rows[0]).sort()).toEqual([
+        "bytes",
+        "digest",
+        "id",
+        "kind",
+        "rev",
+        "row",
+        "seq",
+      ]);
+
+      const received = [...page.rows.map((row: any) => row.seq)];
+      if (page.more) {
+        const resumedResponse = await worker.fetch(
+          request(
+            `/v1/changes?since=${page.next}&limit=${limit}`,
+            "GET",
+            undefined,
+            fixture.token,
+          ),
+          fixture.env,
+        );
+        expect(resumedResponse.status).toBe(200);
+        const resumed = (await resumedResponse.json()) as any;
+        expect(resumed.rows.map((row: any) => row.seq)).toEqual([limit + 1]);
+        expect(resumed.next).toBe(total);
+        expect(resumed.more).toBe(false);
+        received.push(...resumed.rows.map((row: any) => row.seq));
+      }
+      expect(received).toEqual(Array.from({ length: total }, (_, index) => index + 1));
+
+      const exhaustedResponse = await worker.fetch(
+        request(`/v1/changes?since=${total}&limit=${limit}`, "GET", undefined, fixture.token),
+        fixture.env,
+      );
+      const exhausted = (await exhaustedResponse.json()) as any;
+      expect(exhausted.rows).toEqual([]);
+      expect(exhausted.next).toBe(total);
+      expect(exhausted.more).toBe(false);
+      expect(exhausted.head).toBe(total);
+    } finally {
+      await fixture.clean();
+    }
+  });
+
+  it("keeps byte-limited pages ordered when the head moves between requests", async () => {
+    const fixture = await isolatedFixture();
+    try {
+      const initialTotal = 11;
+      await seedRecords(fixture.pg, initialTotal, 350);
+      await fixture.pg.query(
+        "UPDATE records SET seq=14 WHERE id='00000000-0000-4000-8000-000000000004'",
+      );
+      await fixture.pg.query("UPDATE library SET seq=14");
+      const maxBytes = 2048;
+      const received: number[] = [];
+      const pageHeads: number[] = [];
+      let cursor = 0;
+      let previousHead = 0;
+      let addedAfterFirstPage = false;
+      let pageCount = 0;
+      while (true) {
+        const previousCursor = cursor;
+        const response = await worker.fetch(
+          request(
+            `/v1/changes?since=${cursor}&limit=100&maxBytes=${maxBytes}`,
+            "GET",
+            undefined,
+            fixture.token,
+          ),
+          fixture.env,
+        );
+        expect(response.status).toBe(200);
+        const payload = await response.text();
+        expect(new TextEncoder().encode(payload).byteLength).toBeLessThanOrEqual(maxBytes);
+        const page = JSON.parse(payload) as any;
+        pageCount++;
+        expect(page.head).toBeGreaterThanOrEqual(previousHead);
+        expect(page.head).toBeGreaterThanOrEqual(page.next);
+        expect(page.rows.length).toBeGreaterThan(0);
+        expect(page.rows.length).toBeLessThanOrEqual(100);
+        expect(page.rows.map((row: any) => row.seq)).toEqual(
+          [...page.rows.map((row: any) => row.seq)].sort((a: number, b: number) => a - b),
+        );
+        expect(page.next).toBe(page.rows[page.rows.length - 1].seq);
+        expect(page.next).toBeGreaterThan(previousCursor);
+        received.push(...page.rows.map((row: any) => row.seq));
+        pageHeads.push(page.head);
+        previousHead = page.head;
+        cursor = page.next;
+
+        if (!addedAfterFirstPage) {
+          const noteId = "00000000-0000-4000-8000-000000000015";
+          await fixture.pg.query(
+            "INSERT INTO records(kind,id,rev,seq,digest,row) VALUES('note',$1,1,15,$2,$3::jsonb)",
+            [noteId, digest, JSON.stringify({ body: "new head", seq: 15 })],
+          );
+          await fixture.pg.query("UPDATE library SET seq=15");
+          addedAfterFirstPage = true;
+        }
+        if (!page.more) break;
+        expect(page.next).toBeLessThan(page.head);
+      }
+      expect(pageCount).toBeGreaterThan(1);
+      expect(pageHeads).toContain(14);
+      expect(pageHeads).toContain(15);
+      expect(received).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 14, 15]);
+
+      const exhaustedResponse = await worker.fetch(
+        request(
+          `/v1/changes?since=${cursor}&limit=100&maxBytes=${maxBytes}`,
+          "GET",
+          undefined,
+          fixture.token,
+        ),
+        fixture.env,
+      );
+      const exhausted = (await exhaustedResponse.json()) as any;
+      expect(exhausted.rows).toEqual([]);
+      expect(exhausted.next).toBe(cursor);
+      expect(exhausted.more).toBe(false);
+    } finally {
+      await fixture.clean();
+    }
+  });
+});
+
+describe("v1 blob range contract", () => {
+  it.each([192 * 1024, 192 * 1024 + 1, 2 * 192 * 1024 + 137])(
+    "downloads %i bytes through final-range completion without omissions",
+    async (size) => {
+      const fixture = await isolatedFixture();
+      try {
+        const original = Uint8Array.from({ length: size }, (_, index) => (index * 31 + 7) % 256);
+        const hash = Array.from(
+          new Uint8Array(await crypto.subtle.digest("SHA-256", original)),
+        )
+          .map((value) => value.toString(16).padStart(2, "0"))
+          .join("");
+        await fixture.pg.query(
+          "INSERT INTO blobs(hash,mime,size,data,complete) VALUES($1,$2,$3,decode($4,'base64'),true)",
+          [hash, "application/octet-stream", size, Buffer.from(original).toString("base64")],
+        );
+        const partialHash = "f".repeat(64);
+        await fixture.pg.query(
+          "INSERT INTO blobs(hash,mime,size,data,complete) VALUES($1,$2,3,decode($3,'base64'),false)",
+          [partialHash, "application/octet-stream", "aGk="],
+        );
+        const incomplete = await worker.fetch(
+          request(`/v1/blobs/${partialHash}`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        expect(incomplete.status).toBe(404);
+
+        const firstResponse = await worker.fetch(
+          request(`/v1/blobs/${hash}`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        expect(firstResponse.status).toBe(200);
+        const first = (await firstResponse.json()) as any;
+        expect(Object.keys(first).sort()).toEqual(["complete", "data", "mime", "offset", "size"]);
+        expect(typeof first.offset).toBe("number");
+        expect(typeof first.size).toBe("number");
+        expect(first.offset).toBe(0);
+        expect(first.size).toBe(size);
+        expect(first.mime).toBe("application/octet-stream");
+        expect(first.data).not.toMatch(/\s/);
+        expect(Buffer.from(first.data, "base64").length).toBe(Math.min(size, 192 * 1024));
+        expect(first.complete).toBe(size <= 192 * 1024);
+
+        const nonzeroResponse = await worker.fetch(
+          request(`/v1/blobs/${hash}?offset=17&limit=512`, "GET", undefined, fixture.token),
+          fixture.env,
+        );
+        const nonzero = (await nonzeroResponse.json()) as any;
+        expect(nonzero.offset).toBe(17);
+        expect(nonzero.complete).toBe(false);
+        expect(Buffer.from(nonzero.data, "base64")).toEqual(Buffer.from(original.slice(17, 529)));
+
+        const assembled = new Uint8Array(size);
+        const offsets: number[] = [];
+        let offset = 0;
+        let complete = false;
+        while (!complete) {
+          offsets.push(offset);
+          const response = await worker.fetch(
+            request(`/v1/blobs/${hash}?offset=${offset}`, "GET", undefined, fixture.token),
+            fixture.env,
+          );
+          expect(response.status).toBe(200);
+          const part = (await response.json()) as any;
+          const data = Buffer.from(part.data, "base64");
+          expect(part.data).not.toMatch(/\s/);
+          expect(part.offset).toBe(offset);
+          expect(data.length).toBeLessThanOrEqual(192 * 1024);
+          expect(part.complete).toBe(offset + data.length >= size);
+          expect(data.length > 0 || part.complete).toBe(true);
+          assembled.set(data, offset);
+          offset += data.length;
+          complete = part.complete;
+        }
+        expect(offset).toBe(size);
+        expect(offsets).toEqual(
+          Array.from({ length: Math.ceil(size / (192 * 1024)) }, (_, index) => index * 192 * 1024),
+        );
+        expect(
+          Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", assembled)))
+            .map((value) => value.toString(16).padStart(2, "0"))
+            .join(""),
+        ).toBe(hash);
+      } finally {
+        await fixture.clean();
+      }
+    },
+  );
 });
 
 describe("account authorization (production sign-in path)", () => {

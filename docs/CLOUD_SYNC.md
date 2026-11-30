@@ -168,6 +168,24 @@ Migration `0002_changes_bytes.sql` adds the per-row `bytes` response field; it
 must be applied before deploying the bundle that consumes it. The Worker never decodes or encodes blob bytes: Postgres does
 (`encode(substring(...),'base64')`, `decode($1,'base64')`, built-in `sha256()`).
 
+Change pages preserve the installed v1 fields and types. The Worker uses one
+extra database row only to determine whether another change exists; it never
+includes that lookahead row in `rows`, so the response has at most the
+requested (normalized to 1–100) row limit. Byte truncation also sets `more`.
+`next` is the last returned numeric `seq`, or the request's `since` when no rows
+are returned. Callers resume with `since=next`; sequence gaps are valid. The
+ordered rows and `head` come from the same database query snapshot. A later
+request can report a newer `head` as new changes arrive, and resuming from the
+previous `next` includes them without skipping changes. An exhausted page has
+`rows: []`, `next` equal to `since`, and `more: false`.
+
+For `GET /v1/blobs/{sha256}`, the database query still exposes only completely
+stored blobs. The response's `complete` means this range contains the final
+stored bytes: it is true when `offset + decoded data length` reaches `size`,
+and false for an earlier slice. `offset` echoes the requested byte position;
+the next request starts at `offset + decoded data length`. The client can stop
+on `complete`, then checks the assembled size and SHA-256 before local storage.
+
 ### 3.5 Push (all or nothing, retry safe)
 
 Request `{libraryId, batchId, rows:[{kind, id, baseRev, digest, row}]}`, at most

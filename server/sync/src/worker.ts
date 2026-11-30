@@ -424,10 +424,11 @@ async function route(req: Request, env: Env): Promise<Response> {
       maxBytes = Math.min(262144, Math.max(1024, rawBytes));
     const r = await database.query<any>("SELECT sync_changes($1,$2) AS result", [since, limit + 1]),
       result = r.rows[0]?.result ?? { rows: [], head: 0 };
-    let rows = result.rows as any[],
-      kept: any[] = [],
+    const rows = result.rows as any[],
+      pageRows = rows.slice(0, limit);
+    let kept: any[] = [],
       bytes = 256;
-    for (const item of rows) {
+    for (const item of pageRows) {
       const n = Number(item.bytes) + 128 + (kept.length ? 1 : 0);
       if (!kept.length && bytes + n > maxBytes)
         return fail("row_too_large", "One record exceeds the requested page size", 413);
@@ -440,7 +441,7 @@ async function route(req: Request, env: Env): Promise<Response> {
         libraryId: result.libraryId ?? null,
         rows: kept,
         next,
-        more: rows.length > kept.length || (kept.length >= limit && rows.length > limit),
+        more: kept.length < rows.length,
         head: Number(result.head),
       });
     responseStats.set(response, { rows: kept.length, bytes });
@@ -526,7 +527,13 @@ async function route(req: Request, env: Env): Promise<Response> {
     const offset = rawOffset,
       limit = Math.min(196608, Math.max(1, rawLimit));
     const r = await database.query<any>(
-      `SELECT size,mime,$2::bigint AS offset,replace(encode(substring(data from ($2::bigint+1)::integer for $3::integer),'base64'),chr(10),'') AS data,complete FROM blobs WHERE hash=$1 AND complete`,
+      `SELECT size,mime,$2::bigint AS offset,
+          replace(encode(chunk,'base64'),chr(10),'') AS data,
+          ($2::bigint+octet_length(chunk))>=size AS complete
+        FROM (
+          SELECT size,mime,substring(data from ($2::bigint+1)::integer for $3::integer) AS chunk
+          FROM blobs WHERE hash=$1 AND complete
+        ) AS blob_range`,
       [blobMatch[1], offset, limit],
     );
     return r.rows[0]

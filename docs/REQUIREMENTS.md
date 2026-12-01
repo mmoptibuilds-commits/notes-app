@@ -1,11 +1,11 @@
 # Product and engineering requirements
 
-Accepted owner decisions from the roadmap discussions, organized by domain rather than questionnaire number. Release placement and technical implementation remain proposals until approved. This is a future requirements register, not a description of already shipped behavior. Where an exact design was not settled, keep the choice open rather than assuming approval.
+Accepted owner decisions from the roadmap discussions, organized by domain rather than questionnaire number. Release priority, scope decisions and execution policy are recorded once in [DECISIONS.md D23](DECISIONS.md#d23-release-priority-scope-and-execution-policy-2026-12-01); this file does not repeat them. Release placement and technical implementation remain proposals until approved. This is a future requirements register, not a description of already shipped behavior. Where an exact design was not settled, keep the choice open rather than assuming approval.
 
 ## Product and safety
 
-- Primarily one human owner and their agents; a free public offline edition if feasible, with users supplying their own sync server if desired. Do not build a hosted multi-user commercial service.
-- Target v2.0 before December 31, 2026, without trading away stability; necessary/easy work first, parallel agents for independent tasks, sequential verified releases.
+- One human owner and their agents; the owner's personal application is the focus (public distribution deferred, D23). Do not build a hosted multi-user commercial service.
+- Stability is not traded for dates; release order follows D23.
 - Critical data integrity, security and basic editor correctness precede features. Small fixes use patch versions. Keep the current stack and use targeted refactors and dependency upgrades only when justified.
 - Cloud server may read notes for merging; no end-to-end encryption claim. Google sign-in for human owner; five human devices, separate agent connections.
 - No additional spending. Existing subscriptions and prepaid balances allowed when useful; no new credit purchases. No private account details in repository.
@@ -33,7 +33,7 @@ Accepted owner decisions from the roadmap discussions, organized by domain rathe
 - Ctrl+Up/Down paragraph navigation; last-line Down must not wrap upward; Linux vertical mouse drag selection and scrolling work. Preserve cursor, selection and focus during formatting. Regression-test basic Ctrl+A/C/X, paste, Shift-selection, arrows, touch and keyboard behaviors.
 - Inline code monospace; code blocks with language labels, Copy, highlighting and word-wrap controls. Keep existing rich-text format unless safe combination of quote/list/code is proven.
 - Undo/Redo includes checklist toggles and moves between completed/unfinished sections; top-bar buttons with optional toolbar duplicates.
-- Synchronized bounded history: target 30 versions or 30 days subject to storage; exact retention policy to be specified. Save failure keeps a recoverable draft and warns user.
+- Synchronized bounded history: target 30 versions or 30 days subject to storage; exact retention policy to be specified. Investigation only in 1.4.0; implementation gated as in D23. Save failure keeps a recoverable draft and warns user.
 - Built-in/custom templates, heading outline, Markdown typing shortcuts, Find and Replace on Android/Linux, unfinished checklist filter, optional distraction-free mode. No editor slash commands.
 - Tables later after stable editor. Rich link preview on request plus setting for automatic preview, subject to privacy/network review.
 - Internal note links via search and backlinks in Note details. Details include created/edited dates, folder, word/character counts, size and backlinks. Image Copy and Save actions.
@@ -68,7 +68,7 @@ Accepted owner decisions from the roadmap discussions, organized by domain rathe
 
 ## Development and acceptance
 
-- Codex may lead; Claude leads difficult work with Codex workers where useful; Antigravity/Gemini for implementation/review where measurable; OpenCode additional bounded workers. Native harnesses, standard speed, minimal context, no unnecessary plugins. No T3 Code.
+- Tooling, models and spending: D23 and [AGENT_TOOLING.md](AGENT_TOOLING.md).
 - Separate branches/worktrees, explicit path ownership and durable handovers. Laptop integration/physical testing, other machine and eligible cloud environments for independent tasks. Actual account access checked at kickoff; never put credentials or usage details in Git.
 - Run Flutter and Worker checks, optional package builds and appropriate real-device tests. Reproduce basic defects before fixing, add regressions, record skips honestly. Ask owner for manual tests only after autonomous work ends, not mid-goal; unattended tasks report what remains.
 - Keep approved requirements and changed behavior documented. Future ideas remain possible; the roadmap is not frozen forever. Existing security, signing, merge and deployment approval rules remain in force.

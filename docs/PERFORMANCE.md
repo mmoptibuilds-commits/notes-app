@@ -58,7 +58,9 @@ tool/perf/android_startup.sh emulator-5554 com.mmoptibuilds.notes
 ```
 
 The target must be detected as an emulator. `--allow-physical` explicitly opts
-out of that check. The script uses `adb -s`, launches the package's main
+out of that check; with it, use only the isolated
+`com.mmoptibuilds.notes.cloudtest` package, never the owner's personal
+`com.mmoptibuilds.notes` app. The script uses `adb -s`, launches the package's main
 launcher activity with `am start -W`, and reports launch timing, total PSS from
 `dumpsys meminfo`, and rendered/janky frame counts from `dumpsys gfxinfo` when
 available. It does not clear or modify app data. It refuses the legacy package

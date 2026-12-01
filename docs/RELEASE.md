@@ -217,6 +217,9 @@ Worker, Neon or Google secret may be committed.
 
 ## Historical schema 4 upgrade and rollback (1.2.0 to 1.3.0)
 
+Owner-only steps: agents never perform the installs, rollbacks or data moves in
+this section and the next on personal installations.
+
 The schema 4 transition first shipped in 1.3.0. Install the current stable
 version from the published GitHub release: the in-app updater on
 Linux (signed manifest) or the APK on Android, as an in-place update signed with

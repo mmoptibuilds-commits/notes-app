@@ -64,7 +64,8 @@ simplicity and intuitive editing matter more than feature count.
 - LAN sync is direct and encrypted. Optional private cloud sync is off until the
   user signs in with the owner's Google account and explicitly uploads a library.
   The server stores notes as readable JSON, so cloud sync is not end-to-end
-  encrypted. LAN sync remains available and unchanged.
+  encrypted. Re-linking a cloud library requires review and confirmation; LAN
+  sync remains available and unchanged.
 - Cloud sync automatically combines non-overlapping edits to different lines.
   Conflicting edits are kept for review; no version is silently dropped.
 - Trash is kept until the user empties it.

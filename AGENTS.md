@@ -108,7 +108,9 @@ Run native experiments only with a build executable (for example `build/linux/x6
   autonomously; do not ask the owner to perform tests that can be automated.
   See `docs/RELEASE.md` "Acceptance testing".
 - Publishing, merging or pushing to `main` and tagging need the owner's
-  approval.
+  approval. Under D23 the main planner may authorize routine documentation
+  and maintenance merges; release tagging, publishing and production
+  deployment stay with the owner.
 
 ## Cloud safety
 
@@ -116,7 +118,7 @@ Run native experiments only with a build executable (for example `build/linux/x6
   instance or the test Worker; live tests may use only the test Worker.
 - Never print or commit Worker, Neon or Google secrets. Worker runtime has no
   package dependencies; follow `server/sync/README.md` for server changes.
-- App schema is version 4. Apply append-only `server/sync/migrations/` to Neon
+- App schema is version 5 (`schemaVersion` in `lib/data/migrations.dart`). Apply append-only `server/sync/migrations/` to Neon
   separately from Worker deployment.
 - A `NOTES_DATA_DIR` instance has no cloud unless `NOTES_CLOUD_URL` is set and
   stores its session in its own directory.

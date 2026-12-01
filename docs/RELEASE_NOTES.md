@@ -1,3 +1,18 @@
+# Notes 1.3.3
+
+Cloud sync reliability improvements for paginated changes, large attachments,
+uploads and interrupted first uploads. See the [changelog](../CHANGELOG.md#133---2026-12-01)
+for the full fix list.
+
+## Upgrading from 1.3.2
+
+This release keeps schema version 5; no local database migration is required.
+Install the Linux update from **Settings → About → App updates** and confirm
+it, or install the matching APK over the existing Android app. The Android
+package must retain the existing signing certificate.
+
+---
+
 # Notes 1.3.2
 
 Safer local recovery, cloud quarantine handling, Linux update checks and

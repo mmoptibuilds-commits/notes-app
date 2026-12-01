@@ -1,6 +1,6 @@
 # Notes roadmap
 
-Status: [v1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) is distributed (build 20261128). The v1.3.3 cloud reliability candidate is prepared as build 20261201; A18/H003 destructive attachment cleanup remains deferred because no safe predicate is established, and A19 storage changes are not needed. Later releases remain proposed. Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8).
+Status: [v1.3.3](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.3) is published (build 20261201, 2026-12-01); A18/H003 destructive attachment cleanup remains deferred because no safe predicate is established, and A19 storage changes are not needed. Later releases remain proposed. Tooling is merged in [PR #8](https://github.com/mmoptibuilds-commits/notes-app/pull/8).
 
 Read [REQUIREMENTS.md](REQUIREMENTS.md) for accepted product decisions, [BACKLOG.md](BACKLOG.md) for the complete inventory, and [plans/v1.3.2.md](plans/v1.3.2.md) for the approved application patch. Existing [PRODUCT.md](PRODUCT.md) describes current behavior; future decisions do not retroactively change shipped behavior.
 
@@ -43,13 +43,13 @@ Workspace authorization must apply to notes, search, folders, Trash, history, me
 
 Candidate code `dd11eb6` on `codex/v133-setup` passed all local gates and independent review (see [handovers/v1.3.3.md](handovers/v1.3.3.md)). The release-completion gates above still apply. Remaining steps, in order, each needing the owner's approval where stated:
 
-1. Push `codex/v133-setup` and open a draft PR against `main`; GitHub CI must pass on the PR head.
-2. Owner review and merge into `main` (owner approval).
-3. Deploy the Worker to the test Worker, verify, then production (owner approval). No Neon migration is added.
-4. Android release signing and build, consolidated manual device checks including the new cloud screens (owner approval).
-5. Tag `v1.3.3`, publish, install on owner devices, record distribution (owner approval).
+1. Done (PR #13): push `codex/v133-setup` and open a draft PR against `main`; GitHub CI must pass on the PR head.
+2. Done: owner review and merge into `main` (owner approval).
+3. Done 2026-12-01: deploy the Worker to the test Worker, verify, then production (owner approval). No Neon migration is added.
+4. Done: Android release build and isolated acceptance on emulator and the owner's phone (test app only).
+5. Done 2026-12-01: tagged `v1.3.3` at `f6871d8` and published with the signed manifest. The owner installs it on personal devices; agents do not.
 
-v1.4.0 implementation stays closed until these complete. The existing `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish` branches are not part of v1.3.3.
+v1.3.3 is complete; v1.4.0 work has not started. The existing `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish` branches are not part of v1.3.3.
 
 ## Beyond v2.0 and open placement
 

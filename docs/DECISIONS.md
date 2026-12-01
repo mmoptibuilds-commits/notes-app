@@ -266,3 +266,47 @@ is supplied. Its session is stored inside that development instance's directory
 instead of the system secure store. This prevents experiments from signing in
 to or replacing the production app's local cloud session. Live tests must use
 the isolated test Worker.
+
+## D23. Release priority, scope and execution policy (2026-12-01)
+Approved by the owner at the v1.3.3 stable baseline. This is the single
+authoritative record of these decisions; other documents link here instead of
+restating them. Later approved changes amend this entry with a new date.
+
+- **Release priority:** (1) editor reliability, (2) everyday experience,
+  (3) live collaboration, (4) reminders, widgets, backups and exports,
+  (5) hardening and stabilization, (6) additional platforms, (7) workspaces and
+  agent integration. v1.4.0, v1.5.0 and v1.6.0 keep their existing scope.
+  (Version numbers after 1.6.0 were set by the amendment below.) December 31, 2026 is an aspirational stabilization
+  target, not a release deadline or commitment.
+- **Synchronized note history (H017):** investigate during v1.4.0.
+  Implementation depends on proven data safety, old-client compatibility,
+  storage requirements and compatibility with the future collaboration
+  architecture.
+- **Public distribution (R08):** deferred indefinitely. Work focuses on the
+  owner's personal application. The backlog item is kept.
+- **Execution policy:** ChatGPT is the main planner. Claude Code is the sole
+  execution orchestrator. Workers: GPT-6 Luna (up to Max reasoning, optionally
+  at 1.5x speed), Gemini 4 Hydrogen through `agy`, and Haiku 5.5 for fast
+  intelligent tasks. No Sol, no OpenCode, no unnecessary plugins and no new
+  expenditure. Independent workers are unlimited within actual hardware and
+  service capacity. Parallel development across releases is allowed in
+  isolated worktrees; integration, verification and publication remain
+  sequential. Routine engineering and GitHub decisions may be delegated to the
+  main planner; the owner-approval rules in `AGENTS.md` (merging or pushing to
+  `main`, tagging, publishing, production deployment) and every
+  personal-installation safety rule stay in force. Agents never install or
+  update the owner's personal apps.
+- **Preserved work:** every backlog ID is kept; deferred items do not
+  disappear. The `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish`
+  branches are preserved.
+
+**Amendment 2026-12-01 (release numbering).** The owner kept the original
+version numbers with the new scopes: v1.3.3 cloud reliability (released);
+v1.4.0 editor reliability; v1.5.0 everyday experience and UI polish; v1.6.0
+live collaboration and cloud sync; v1.7.0 reminders, widgets, backups, exports
+and Android integration; v1.8.0 hardening, stabilization and performance;
+v1.9.0 additional platforms (iPhone, Windows, iPad); v2.0.0 workspaces, agent
+integration, CLI, MCP and conversations. The P4–P7 labels are retired.
+December 31, 2026 is an aspirational development target, not a deadline;
+reliability is never compromised to meet it. H017 stays an investigation in
+v1.4.0 and public distribution stays deferred indefinitely.

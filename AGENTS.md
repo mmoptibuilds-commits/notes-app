@@ -39,7 +39,12 @@ Run native experiments only with a build executable (for example `build/linux/x6
 
 ## Parallel work
 
+- Execution policy and release priority: `docs/DECISIONS.md` D23. Claude Code
+  is the sole execution orchestrator; ChatGPT is the main planner. No new
+  expenditure.
 - Claim a task and its paths before editing. Use a separate branch and worktree.
+  Parallel work across releases is allowed; integration, verification and
+  publication stay sequential.
 - Record checkpoints and remaining work in the shared task record. Have a
   separate reviewer verify the exact commit in a clean worktree before merge.
 - Edit repository skills in `.agents/skills/` and regenerate the Claude mirrors.

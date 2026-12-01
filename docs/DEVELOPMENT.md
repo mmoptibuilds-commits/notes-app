@@ -124,7 +124,7 @@ cloud configured and never falls back to the production server:
 
 ```bash
 mkdir -p /tmp/notes-dev
-NOTES_DATA_DIR=/tmp/notes-dev NOTES_CLOUD_URL=https://<test worker> notes
+NOTES_DATA_DIR=/tmp/notes-dev NOTES_CLOUD_URL=https://<test worker> build/linux/x64/release/bundle/notes
 ```
 
 Development sessions stay in that instance's plain-text `cloud-session.json`

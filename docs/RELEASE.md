@@ -139,8 +139,8 @@ other asset whose name contains `apk`.
 Permanent rule: never install, update, uninstall, downgrade, clear or launch
 the owner's personal Notes installations (Android `com.mmoptibuilds.notes`;
 Linux `~/.local/opt/notes` and `~/.local/share/com.mmoptibuilds.notes`). The
-owner updates them manually after the release is published. Reading their
-version or signing certificate is allowed.
+owner installs releases on them manually; agents never do, not even after
+publication. Reading their version or signing certificate is allowed.
 
 All acceptance tests run autonomously against isolated test installations and
 the test Worker (`notes-sync-test`) with the test Neon database and synthetic
@@ -151,9 +151,9 @@ notes:
   `tool/cloud_device_test.sh <serial> <test-worker-url> [scenario|latency]` and
   `tool/cloud_setup_ui_test.sh <serial> <test-worker-url>` refuse any other
   package id.
-- Linux: run the release bundle with its own `HOME` and `NOTES_DATA_DIR`
-  (for an installer test, run `install.sh` with `HOME` set to a temporary
-  directory), never the installed `notes` launcher.
+- Linux: run the release bundle (never the installed `notes` launcher) with
+  `HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` pointing into one temporary directory, `NOTES_DATA_DIR` set (it selects the file key store, so the real keyring is never read or written), and a separate D-Bus session (`dbus-run-session`) so the owner's Secret Service is unreachable. For an installer test, run `install.sh` with the same temporary
+  `HOME` and XDG variables, then start the copy under that `HOME`.
 - Release-signing continuity is checked without installing: compare the
   release APK's certificate with `tool/release_cert_sha256.txt` and with the
   APK pulled read-only from the owner's device.

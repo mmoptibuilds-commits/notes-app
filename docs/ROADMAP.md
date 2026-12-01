@@ -6,20 +6,20 @@ Approved owner decisions, including release priority and execution policy, are r
 
 ## Release sequence
 
-Releases follow the approved priority order in D23. v1.4.0, v1.5.0 and v1.6.0 keep their scope; version numbers after 1.6.0 are undecided, so later rows are named by priority. December 31, 2026 remains an aspirational stabilization target, not a release deadline or commitment. Dates are aspirational, not promises. Split or defer unfinished scope rather than weaken data safety.
+Releases follow the approved priority order in D23. Version numbers and scopes follow D23 as amended. December 31, 2026 remains an aspirational stabilization target, not a release deadline or commitment. Dates are aspirational, not promises. Split or defer unfinished scope rather than weaken data safety.
 
 | Release | Candidate window | Purpose and dependencies | Exit gate |
 | --- | --- | --- | --- |
 | Preparation | Complete | Six skills, four harnesses, isolated worktrees, CI, documentation | PR #8 merged; main CI passed |
 | 1.3.2 | Released | Data integrity: Linux sequence allocation, recovery backups, draft persistence, updater and quarantine safeguards | Crash/recovery, encrypted migration, relevant updater and regression checks |
-| 1.3.3 | Dec 1–4 | Cloud reliability: pagination, attachment downloads, initial upload recovery, request sizing, legacy IDs, retries and relinking | A07–A17 implementation and regression work recorded in v1.3.3 handovers; A18/H003 cleanup deferred without a safe predicate; A19 storage change not needed |
+| 1.3.3 | Released 2026-12-01 | Cloud reliability: pagination, attachment downloads, initial upload recovery, request sizing, legacy IDs, retries and relinking | A07–A17 implementation and regression work recorded in v1.3.3 handovers; A18/H003 cleanup deferred without a safe predicate; A19 storage change not needed |
 | 1.4.0 | Dec 4–7 | Editor reliability after safe saves and sync: selection/keyboard, formatting, Undo/Redo, code, find/replace, Markdown shortcuts, bounded history investigation (implementation conditional under D23) | Mouse, keyboard, touch, reopen and sync regression tests |
 | 1.5.0 | Dec 7–11 | Everyday UX: desktop controls, organization, templates, links, details, Android toolbar, themes/backgrounds, change log | Responsive, accessibility, keyboard and performance checks |
-| 1.6.0 | Dec 11–16 | Open-note updates, concurrent editing, presence, offline merge and recovery; LAN removal only after cloud parity | Prototype proves convergence, replay, old-peer handling and free-tier budget |
-| Priority 4 (version undecided) | After 1.6.0 | Reminders, widgets, Android sharing and ABI builds, scheduled/encrypted backups, exports | Reminder restart/timezone, backup restore and supported ABI checks |
-| Priority 5 (version undecided) | After priority 4 | Hardening and stabilization; no last-minute major features | Integrated migration/security/recovery/performance checks, signed packages and real updater |
-| Priority 6 (version undecided) | After priority 5 | Additional platforms: iPhone online-first web, Windows native, then responsive iPad web | Real Safari and Windows auth/install/edit/attachment tests |
-| Priority 7 (version undecided) | After priority 6 | Isolated workspaces, scoped agent identity, shared API, CLI/MCP, chat and queued mentions | Cross-workspace denial tests for all paths, including old clients and attachments |
+| 1.6.0 | Dec 11–16 | Live collaboration and cloud sync: open-note updates, concurrent editing, presence, offline merge and recovery; LAN removal only after cloud parity | Prototype proves convergence, replay, old-peer handling and free-tier budget |
+| 1.7.0 | Dec 2026 or later | Reminders, widgets, Android integration (sharing, ABI builds), scheduled/encrypted backups, exports | Reminder restart/timezone, backup restore and supported ABI checks |
+| 1.8.0 | Dec 2026 or later | Hardening, stabilization and performance; no last-minute major features | Integrated migration/security/recovery/performance checks, signed packages and real updater |
+| 1.9.0 | Dec 2026 or later | Additional platforms: iPhone online-first web, Windows native, then responsive iPad web | Real Safari and Windows auth/install/edit/attachment tests |
+| 2.0.0 | Dec 2026 or later | Workspaces, agent integration: scoped agent identity, shared API, CLI/MCP, conversations and queued mentions | Cross-workspace denial tests for all paths, including old clients and attachments |
 
 Synchronized note history (H017) is investigated during 1.4.0; implementation is approved only after the investigation proves data safety, old-client compatibility, acceptable storage and compatibility with the 1.6.0 collaboration architecture. Public distribution is deferred indefinitely (R08); work targets the owner's personal application.
 
@@ -29,7 +29,7 @@ Retain Flutter/Dart, native encrypted SQLite, Cloudflare Worker and Neon. Native
 
 Prioritize reliable storage and sync before editor collaboration. Prototype Quill Delta operational transformation and authoritative ordering/replay; evaluate an established CRDT only if necessary. Durable Object WebSockets are a candidate for throttled live updates, not a decided deployment. Benchmark resource usage and validate offline convergence before replacing Review edits. Keep recoverable conflicts if automatic merging cannot be demonstrated safe. Object storage is a candidate for attachment performance; do not migrate production blobs without tested recovery and verified free-tier capacity.
 
-Workspace authorization (priority 7) must apply to notes, search, folders, Trash, history, messages, attachment access and every API/CLI/MCP request. Personal workspaces cannot be accessed by agents. Use revocable scoped agent identities, not database credentials. Offline agent messages queue; Notes does not start agent processes.
+Workspace authorization (2.0.0) must apply to notes, search, folders, Trash, history, messages, attachment access and every API/CLI/MCP request. Personal workspaces cannot be accessed by agents. Use revocable scoped agent identities, not database credentials. Offline agent messages queue; Notes does not start agent processes.
 
 ## Development and release gates
 
@@ -56,6 +56,6 @@ v1.3.3 is complete; v1.4.0 work has not started. The existing `editor/v1.4-toolb
 
 Editable tables after editor stabilization; offline iPhone web after online version; Android tablet-specific layout after Windows and iPad; calendar export; recovery keys after backup improvements; advanced agent task assignment; rich link previews on request plus opt-in automation; broader self-hosted sync packaging and public offline distribution (deferred indefinitely). English only. No app lock, screenshot shield, slash commands, Google Keep import, encrypted legacy Notebook import or new LAN features. No automated agent launching under the current requirements.
 
-Auto-trash with fresh grace for existing items and battery-aware Android background sync are accepted; priority 4 is a candidate, exact placement remains open. Optional image compression and performance work require measurements. First-install motion, history retention details, background image storage, notification permissions and dependency choices need release-specific validation. No obligation to ship a feature merely to fill a release.
+Auto-trash with fresh grace for existing items and battery-aware Android background sync are accepted; 1.7.0 is a candidate, exact placement remains open. Optional image compression and performance work require measurements. First-install motion, history retention details, background image storage, notification permissions and dependency choices need release-specific validation. No obligation to ship a feature merely to fill a release.
 
 See the [backlog](BACKLOG.md) for individual inventory decisions, evidence and audit overlap.

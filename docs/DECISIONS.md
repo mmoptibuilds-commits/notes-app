@@ -276,8 +276,7 @@ restating them. Later approved changes amend this entry with a new date.
   (3) live collaboration, (4) reminders, widgets, backups and exports,
   (5) hardening and stabilization, (6) additional platforms, (7) workspaces and
   agent integration. v1.4.0, v1.5.0 and v1.6.0 keep their existing scope.
-  Version numbers after 1.6.0 are undecided; the backlog labels these
-  priorities P4–P7. December 31, 2026 is an aspirational stabilization
+  (Version numbers after 1.6.0 were set by the amendment below.) December 31, 2026 is an aspirational stabilization
   target, not a release deadline or commitment.
 - **Synchronized note history (H017):** investigate during v1.4.0.
   Implementation depends on proven data safety, old-client compatibility,
@@ -300,3 +299,14 @@ restating them. Later approved changes amend this entry with a new date.
 - **Preserved work:** every backlog ID is kept; deferred items do not
   disappear. The `editor/v1.4-toolbar-shortcuts` and `library/v1.5-sort-polish`
   branches are preserved.
+
+**Amendment 2026-12-01 (release numbering).** The owner kept the original
+version numbers with the new scopes: v1.3.3 cloud reliability (released);
+v1.4.0 editor reliability; v1.5.0 everyday experience and UI polish; v1.6.0
+live collaboration and cloud sync; v1.7.0 reminders, widgets, backups, exports
+and Android integration; v1.8.0 hardening, stabilization and performance;
+v1.9.0 additional platforms (iPhone, Windows, iPad); v2.0.0 workspaces, agent
+integration, CLI, MCP and conversations. The P4–P7 labels are retired.
+December 31, 2026 is an aspirational development target, not a deadline;
+reliability is never compromised to meet it. H017 stays an investigation in
+v1.4.0 and public distribution stays deferred indefinitely.

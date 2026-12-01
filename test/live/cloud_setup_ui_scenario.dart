@@ -9,7 +9,8 @@ import 'package:notes/sync/cloud/cloud_service.dart';
 import 'package:notes/ui/material.dart';
 import 'package:notes/ui/sync/cloud_screen.dart';
 
-import 'cloud_scenario.dart' show CloudScenarioRole, TestCloudLogin;
+import 'cloud_scenario.dart'
+    show CloudScenarioRole, TestCloudLogin, scenarioLibraryPending;
 
 const _firstNote = '00000000-0000-4000-8000-000000000211';
 const _secondNote = '00000000-0000-4000-8000-000000000212';
@@ -165,10 +166,7 @@ Future<void> runCloudSetupUiScenario(
                     .evaluate()
                     .isEmpty;
           } on CloudApiException catch (error) {
-            if (error.kind == CloudErrorKind.notFound ||
-                error.kind == CloudErrorKind.libraryMismatch) {
-              return false;
-            }
+            if (scenarioLibraryPending(error.kind)) return false;
             rethrow;
           }
         }, timeout: const Duration(minutes: 5));
@@ -181,10 +179,7 @@ Future<void> runCloudSetupUiScenario(
             final library = await httpApi.library();
             return library.state == 'ready' && library.notes >= 2;
           } on CloudApiException catch (error) {
-            if (error.kind == CloudErrorKind.notFound ||
-                error.kind == CloudErrorKind.libraryMismatch) {
-              return false;
-            }
+            if (scenarioLibraryPending(error.kind)) return false;
             rethrow;
           }
         }, timeout: const Duration(minutes: 15));

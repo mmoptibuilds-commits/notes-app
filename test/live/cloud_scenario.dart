@@ -110,11 +110,7 @@ Future<void> runCloudScenario(CloudScenarioRole role, Uri worker) async {
           try {
             library = await httpApi.library();
           } on CloudApiException catch (e) {
-            // No library yet: the Linux role has not uploaded.
-            if (e.kind == CloudErrorKind.libraryMismatch ||
-                e.kind == CloudErrorKind.notFound) {
-              return false;
-            }
+            if (scenarioLibraryPending(e.kind)) return false;
             rethrow;
           }
           if (library.state != 'ready') return false;
@@ -702,3 +698,11 @@ class TestCloudLogin implements CloudLoginLauncher {
   @override
   void cancel() {}
 }
+
+/// Whether role A should keep waiting because the Linux role has not created
+/// the library yet. Since v1.3.3 the client reports a 404 "No library" as
+/// [CloudErrorKind.libraryMissing].
+bool scenarioLibraryPending(CloudErrorKind kind) =>
+    kind == CloudErrorKind.libraryMissing ||
+    kind == CloudErrorKind.libraryMismatch ||
+    kind == CloudErrorKind.notFound;

@@ -18,7 +18,7 @@ are installed only after you confirm.
 
 [![Get it on Orion Store](https://raw.githubusercontent.com/RookieEnough/Orion-Store/refs/heads/main/assets/orion-badge.png)](https://rookieenough.github.io/Orion-Data/app/?id=notes-app)
 
-The current stable release is [Notes 1.3.2](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2) (build 20261128). Installed copies of Notes
+The current stable release is [Notes 1.3.3](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.3) (build 20261201). Installed copies of Notes
 find later stable releases themselves (Settings → About → App
 updates); pre-releases are never offered.
 
@@ -37,12 +37,13 @@ from the same place as the archive, so it cannot prove the archive is genuine.
 The signed manifest can. Download `notes-manifest.json`,
 `notes-manifest.json.sig` and the archive from the same release, save the
 release public key shown in [Release signing key](#release-signing-key) as
-`notes-release.pem`, and run, with the release's version in place of `1.3.1`:
+`notes-release.pem`, and run the commands below. Replace `1.3.3` with the
+downloaded release's version if needed:
 
 ```sh
 sed -n 's/.*"signature":"\([^"]*\)".*/\1/p' notes-manifest.json.sig | base64 -d > notes-manifest.sig.bin
 openssl pkeyutl -verify -pubin -inkey notes-release.pem -rawin -in notes-manifest.json -sigfile notes-manifest.sig.bin
-grep -q "\"filename\":\"notes-1.3.1-linux-x64.tar.gz\",\"platform\":\"linux\",\"sha256\":\"$(sha256sum notes-1.3.1-linux-x64.tar.gz | cut -d' ' -f1)\"" notes-manifest.json && echo "archive matches the signed manifest"
+grep -q "\"filename\":\"notes-1.3.3-linux-x64.tar.gz\",\"platform\":\"linux\",\"sha256\":\"$(sha256sum notes-1.3.3-linux-x64.tar.gz | cut -d' ' -f1)\"" notes-manifest.json && echo "archive matches the signed manifest"
 ```
 
 Continue only if the second command prints `Signature Verified Successfully`
@@ -101,7 +102,9 @@ updates an existing installation with an APK signed by the same certificate.
 
 ## Status
 
-Notes 1.3.2 (build 20261128) is the current stable release.
+Notes 1.3.3 (build 20261201) is the current stable release.
+[Release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.3).
+Notes 1.3.2 (build 20261128) was published 2026-11-28.
 [Release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.2).
 Notes 1.3.1 (build 20261127) was published 2026-11-25.
 [Release page](https://github.com/mmoptibuilds-commits/notes-app/releases/tag/v1.3.1).

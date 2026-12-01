@@ -1,10 +1,11 @@
 # Cloud sync (implementation contract)
 
-Status: implementation contract for Notes 1.3.0, checked against the Worker,
-Dart client, tests and scripts. Where this file and code disagree, update the
-contract to match the shipped behavior and report the difference. It replaces
-the "no server" and "no text merge" statements of the LAN-only design (see
-D20, D21 in [DECISIONS.md](DECISIONS.md)); LAN sync keeps working unchanged.
+Status: implementation contract for the Notes 1.3.3 baseline, checked against
+the Worker, Dart client, tests and scripts. Where this file and code disagree,
+update the contract to match the shipped behavior and report the difference.
+It replaces the "no server" and "no text merge" statements of the LAN-only
+design (see D20, D21 in [DECISIONS.md](DECISIONS.md)); LAN sync keeps working
+unchanged.
 
 ## 1. Goals and hard limits
 

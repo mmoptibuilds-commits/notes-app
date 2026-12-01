@@ -220,10 +220,10 @@ Worker, Neon or Google secret may be committed.
 Owner-only steps: agents never perform the installs, rollbacks or data moves in
 this section and the next on personal installations.
 
-The schema 4 transition first shipped in 1.3.0. Install the current stable
-version from the published GitHub release: the in-app updater on
-Linux (signed manifest) or the APK on Android, as an in-place update signed with
-the same certificate as the installed build. Never uninstall or clear the
+The schema 4 transition first shipped in 1.3.0. For that historical upgrade,
+install the 1.3.0 release from the published GitHub release: the in-app updater
+on Linux (signed manifest) or the APK on Android, as an in-place update signed
+with the same certificate as the installed build. Never uninstall or clear the
 installed app to get past a signing mismatch. No private install is needed
 before publishing; the release is checked with the isolated test app
 (`com.mmoptibuilds.notes.cloudtest`), the test Worker and synthetic notes only.

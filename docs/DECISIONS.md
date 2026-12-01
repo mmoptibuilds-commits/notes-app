@@ -69,6 +69,11 @@ An imported note keeps its legacy id. Its version vector is
 timestamps, so importing the same backup on two devices produces identical
 rows that sync as equal instead of conflicting.
 
+Note (2026-12-01): this deterministic-row statement applies to newly created
+imports. The `restored` action uses the local HLC and merges the imported
+vector into the existing vector before incrementing the local device, so a
+restore is not deterministic across devices (`lib/importer/legacy_backup.dart`).
+
 ## D8. Completed checklist section is a projection
 Upstream removes checked lines from the document on open, keeps only their
 trimmed plain text, and appends them back on save. Here the stored Delta keeps
@@ -137,6 +142,11 @@ findings; outcome of each:
 | 5 | Unreadable rows are skipped while the cursor advances | Kept the skip (retrying a permanently bad row would block all sync) but nothing is discarded any more: rows go to a `quarantine` table (schema v3, newest 500 kept) and are counted in the outcome. |
 | 6 | Attachment traffic and `blobmissing` replies unbounded | Fixed: 512 MiB image bytes per session, one reply per requested hash, 30-minute session deadline. Tested. |
 | 7 | Equal version vectors with different content silently discarded one | Fixed: treated like concurrent edits; both versions kept. Tested. |
+
+Note (2026-12-01): quarantine does not evict old rows to make room. It is
+bounded to 500 rows and 8 MiB; when the next unreadable row would exceed either
+limit, the batch transaction fails and the sender retains the batch for retry
+(`lib/sync/peers.dart`, `lib/sync/sync_session.dart`).
 
 Reviewer's "checked and sound": handshake transcript binding, DH input
 order, directional keys, key confirmation, counters, no downgrade path, pairing
@@ -255,7 +265,7 @@ whole-document conflict handling. The later version stays as the main note and
 the loser remains a conflict copy. Conflict copies leave active, archive and
 trash views and are reached from **Review edits** on their main note. This path
 is cloud-only; LAN sync keeps whole-document conflict copies. See
-[ARCHITECTURE.md](ARCHITECTURE.md#6-merge-rules).
+[ARCHITECTURE.md](ARCHITECTURE.md#62-merge-rules-mergedart).
 
 ## D22. Default cloud endpoint and isolated development instances
 Production builds use `https://notes-sync.mmoptibuilds.workers.dev` by default.
@@ -310,3 +320,8 @@ integration, CLI, MCP and conversations. The P4–P7 labels are retired.
 December 31, 2026 is an aspirational development target, not a deadline;
 reliability is never compromised to meet it. H017 stays an investigation in
 v1.4.0 and public distribution stays deferred indefinitely.
+
+**Amendment 2026-12-01 (merge delegation).** Within the owner-approval rules
+above, the main planner may authorize routine documentation and maintenance
+merges to `main` and safe branch cleanup after verification. Release tagging,
+publishing, signing and production deployment remain owner-approved.

@@ -11,7 +11,8 @@ stores notes in one encrypted SQLite file and syncs directly over LAN between
 up to five of the owner's devices. Optional private cloud sync uses one
 configured Google account and a Cloudflare Worker/Neon server. Cloud sync is
 off until sign-in and explicit upload; the server stores readable note JSON,
-so it is not end-to-end encrypted. See [section 6.9](#69-cloud-sync) and
+so it is not end-to-end encrypted. See
+[section 6.9](#69-cloud-sync-libsynccloud-serversync) and
 [CLOUD_SYNC.md](CLOUD_SYNC.md).
 
 ## 1. Overview and layering
@@ -1088,7 +1089,12 @@ from acting in text fields, the editor, or dialogs.
 The normal tests use synthetic data. The optional `test/private/` audit can
 read a user backup if one is present, so disable that input when running this
 suite under the repository's no-real-data rule. Perf and sync tests that touch
-disk set `NOTES_DATA_DIR` to a temp directory.
+disk set `NOTES_DATA_DIR` to a temp directory. Acceptance runs of the Linux app
+must also set `HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and
+`XDG_CACHE_HOME` inside that temporary directory, and run under a separate
+`dbus-run-session`; use `NOTES_DATA_DIR` and synthetic notes. Android acceptance
+uses only the isolated `com.mmoptibuilds.notes.cloudtest` app and the test
+Worker.
 
 ### 9.3 Running
 
@@ -1184,7 +1190,9 @@ notes, and keep every multi-row write in one transaction. Anything that touches
   `test/android`) and, for the key, agreement between `pinned_keys.dart`,
   `tool/release_signing_pubkeys.json` and the README.
 - Follow `docs/RELEASE.md` and the `notes-release` skill; nothing is pushed,
-  tagged, published or installed on the phone without the owner's yes.
+  tagged or published without the owner's yes. Agents never install, update,
+  uninstall, clear or launch the owner's personal Notes installations; use only
+  the isolated test installations described in `AGENTS.md`.
 
 ## 11. Known limitations
 

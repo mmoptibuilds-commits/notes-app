@@ -32,8 +32,15 @@ seed beneath the configured `NOTES_DATA_DIR`.
 Build the release bundle separately, seed data as above, and run:
 
 ```sh
-tool/perf/linux_startup.sh \
-  build/linux/x64/release/bundle/notes "$data_dir" 8
+tmp_root="$(mktemp -d)"
+mkdir -p "$tmp_root"/{home,data,state,config,cache}
+dbus-run-session -- env \
+  HOME="$tmp_root/home" \
+  XDG_DATA_HOME="$tmp_root/data" \
+  XDG_STATE_HOME="$tmp_root/state" \
+  XDG_CONFIG_HOME="$tmp_root/config" \
+  XDG_CACHE_HOME="$tmp_root/cache" \
+  tool/perf/linux_startup.sh build/linux/x64/release/bundle/notes "$data_dir" 8
 ```
 
 The script runs the binary with `NOTES_DATA_DIR="$data_dir/500"`, records

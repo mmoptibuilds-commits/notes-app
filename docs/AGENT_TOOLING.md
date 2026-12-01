@@ -4,14 +4,14 @@ Open each agent at its worktree root. [AGENTS.md](../AGENTS.md) is the project r
 
 ## Roles and models
 
-The execution policy is [DECISIONS.md D23](DECISIONS.md#d23-release-priority-scope-and-execution-policy-2026-12-01). In practice: ChatGPT plans; Claude Code alone orchestrates execution, creates worktrees, assigns workers, integrates and requests reviews. Workers run as GPT-6 Luna through the Codex harness, Gemini 4 Hydrogen through Antigravity (`agy`), or Haiku 5.5 inside Claude Code. Start as many independent workers as hardware and service capacity allow; never two writers on the same paths. Integrate, verify and publish one release at a time.
+The execution policy is [DECISIONS.md D23](DECISIONS.md#d23-release-priority-scope-and-execution-policy-2026-12-01); it is authoritative for release priority, models, spending and delegation. Apply it with minimal orchestrator tokens and small, task-specific worker context. Do not use automatic paid fallback. Claude Code alone orchestrates execution, creates worktrees, assigns workers, integrates and requests reviews. The approved workers are GPT-6 Luna through the Codex harness (up to Max reasoning, with 1.5x speed when useful), Gemini 4 Hydrogen through Antigravity (`agy`), and Haiku 5.5 for fast tasks, investigations and reviews. No Sol, OpenCode, T3 Code, unnecessary Codex plugins, new spend or automatic paid fallback. Never assign two writers to the same paths. Integrate, verify and publish one release at a time.
 
 ## Parallel tasks
 
 1. The orchestrator assigns one active owner per task and records the target branch, base SHA, write scope and acceptance checks in its issue or branch handover. Coordinate overlapping paths before either task starts. Track approved release scope in the [roadmap](ROADMAP.md) and task state in the [backlog](BACKLOG.md).
 2. Run `git worktree list` and `git status --short --branch`. Create a task worktree with `git worktree add -b <branch> <path> <base-sha>`. Use a unique branch, directory and `NOTES_DATA_DIR` for each task. Keep real data, signing configuration and cloud sessions out of worktrees. Reserve shared emulators and the test Worker with the orchestrator before running tests that alter them.
 3. Keep the task record current. Before switching owners, record the exact checkpoint and next action using the [handover template](HANDOVER.md). Preserve existing dirty worktrees. A committed and authorized pushed checkpoint lets another machine resume.
-4. Ask a separate reviewer to inspect the diff and rerun the relevant checks in a detached worktree at the exact candidate SHA. Record their commands and results. Reverify a changed candidate before merging. Follow the owner approval rules in [AGENTS.md](../AGENTS.md).
+4. Ask a separate reviewer to inspect the diff and rerun the relevant checks in a detached worktree at the exact candidate SHA. Record their commands and results. Reverify a changed candidate before merging. Follow the owner approval and personal-installation safety rules in [AGENTS.md](../AGENTS.md); agents never install, update or launch the owner's personal Notes apps.
 
 ## Skills and harnesses
 

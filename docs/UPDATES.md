@@ -83,8 +83,8 @@ app shows “No stable release published.”
 The key is pinned in `lib/update/pinned_keys.dart` and listed in
 `tool/release_signing_pubkeys.json`; README publishes the PEM and fingerprint.
 A test (`test/update/manifest_test.dart`) fails if the three disagree. The
-first published stable build must contain this key, or its users could never
-verify a signed update.
+first stable release, v1.0.0, included this key; a build without it cannot
+verify signed update manifests.
 
 **Private key custody.** The private key exists only as a GPG-encrypted file
 (AES-256, passphrase held by the owner): one copy in a private local backup

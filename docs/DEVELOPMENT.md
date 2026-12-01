@@ -123,8 +123,17 @@ test endpoint. With no explicit endpoint, a `NOTES_DATA_DIR` instance has no
 cloud configured and never falls back to the production server:
 
 ```bash
-mkdir -p /tmp/notes-dev
-NOTES_DATA_DIR=/tmp/notes-dev NOTES_CLOUD_URL=https://<test worker> build/linux/x64/release/bundle/notes
+tmp_root="$(mktemp -d)"
+mkdir -p "$tmp_root"/{home,data,state,config,cache}
+dbus-run-session -- env \
+  HOME="$tmp_root/home" \
+  XDG_DATA_HOME="$tmp_root/data" \
+  XDG_STATE_HOME="$tmp_root/state" \
+  XDG_CONFIG_HOME="$tmp_root/config" \
+  XDG_CACHE_HOME="$tmp_root/cache" \
+  NOTES_DATA_DIR="$tmp_root/notes" \
+  NOTES_CLOUD_URL=https://<test worker> \
+  build/linux/x64/release/bundle/notes
 ```
 
 Development sessions stay in that instance's plain-text `cloud-session.json`
@@ -143,10 +152,10 @@ For parallel work and independent verification, see [Agent tooling](AGENT_TOOLIN
 
 ## Running the app safely
 
-- Linux: `NOTES_DATA_DIR=$(mktemp -d) build/linux/x64/release/bundle/notes`
-  starts an isolated instance with its own database and a development key file
-  instead of the system keyring. Use this for experiments and for a second
-  device when testing sync on one machine.
+- Linux: for experiments, use the isolated environment described in
+  [Release → Acceptance testing](RELEASE.md#acceptance-testing-isolated-installations-only).
+  It gives the build its own database, configuration and development key file
+  instead of reaching the owner's keyring or XDG data.
 - Synthetic datasets (empty, 50, 500 and a very large note) for manual or
   performance testing: see `docs/PERFORMANCE.md`.
 - Android: use an emulator for experiments, or the isolated

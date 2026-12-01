@@ -134,6 +134,32 @@ candidate, using the first. Include exactly one such asset:
 `notes-<version>-android-arm64.apk`. Never upload an APK checksum sidecar or
 other asset whose name contains `apk`.
 
+## Acceptance testing (isolated installations only)
+
+Permanent rule: never install, update, uninstall, downgrade, clear or launch
+the owner's personal Notes installations (Android `com.mmoptibuilds.notes`;
+Linux `~/.local/opt/notes` and `~/.local/share/com.mmoptibuilds.notes`). The
+owner updates them manually after the release is published. Reading their
+version or signing certificate is allowed.
+
+All acceptance tests run autonomously against isolated test installations and
+the test Worker (`notes-sync-test`) with the test Neon database and synthetic
+notes:
+
+- Android (emulator or the owner's phone): only the
+  `com.mmoptibuilds.notes.cloudtest` APK, which has separate app data.
+  `tool/cloud_device_test.sh <serial> <test-worker-url> [scenario|latency]` and
+  `tool/cloud_setup_ui_test.sh <serial> <test-worker-url>` refuse any other
+  package id.
+- Linux: run the release bundle with its own `HOME` and `NOTES_DATA_DIR`
+  (for an installer test, run `install.sh` with `HOME` set to a temporary
+  directory), never the installed `notes` launcher.
+- Release-signing continuity is checked without installing: compare the
+  release APK's certificate with `tool/release_cert_sha256.txt` and with the
+  APK pulled read-only from the owner's device.
+
+Do not ask the owner to perform tests that can be automated.
+
 ## 7. User release actions
 
 Before publication, review the provenance and permission records, confirm the

@@ -134,6 +134,32 @@ candidate, using the first. Include exactly one such asset:
 `notes-<version>-android-arm64.apk`. Never upload an APK checksum sidecar or
 other asset whose name contains `apk`.
 
+## Acceptance testing (isolated installations only)
+
+Permanent rule: never install, update, uninstall, downgrade, clear or launch
+the owner's personal Notes installations (Android `com.mmoptibuilds.notes`;
+Linux `~/.local/opt/notes` and `~/.local/share/com.mmoptibuilds.notes`). The
+owner installs releases on them manually; agents never do, not even after
+publication. Reading their version or signing certificate is allowed.
+
+All acceptance tests run autonomously against isolated test installations and
+the test Worker (`notes-sync-test`) with the test Neon database and synthetic
+notes:
+
+- Android (emulator or the owner's phone): only the
+  `com.mmoptibuilds.notes.cloudtest` APK, which has separate app data.
+  `tool/cloud_device_test.sh <serial> <test-worker-url> [scenario|latency]` and
+  `tool/cloud_setup_ui_test.sh <serial> <test-worker-url>` refuse any other
+  package id.
+- Linux: run the release bundle (never the installed `notes` launcher) with
+  `HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` pointing into one temporary directory, `NOTES_DATA_DIR` set (it selects the file key store, so the real keyring is never read or written), and a separate D-Bus session (`dbus-run-session`) so the owner's Secret Service is unreachable. For an installer test, run `install.sh` with the same temporary
+  `HOME` and XDG variables, then start the copy under that `HOME`.
+- Release-signing continuity is checked without installing: compare the
+  release APK's certificate with `tool/release_cert_sha256.txt` and with the
+  APK pulled read-only from the owner's device.
+
+Do not ask the owner to perform tests that can be automated.
+
 ## 7. User release actions
 
 Before publication, review the provenance and permission records, confirm the
@@ -190,6 +216,9 @@ Google consent screen's test-user list current while it is in Testing mode. No
 Worker, Neon or Google secret may be committed.
 
 ## Historical schema 4 upgrade and rollback (1.2.0 to 1.3.0)
+
+Owner-only steps: agents never perform the installs, rollbacks or data moves in
+this section and the next on personal installations.
 
 The schema 4 transition first shipped in 1.3.0. Install the current stable
 version from the published GitHub release: the in-app updater on

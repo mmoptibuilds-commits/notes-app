@@ -124,7 +124,7 @@ cloud configured and never falls back to the production server:
 
 ```bash
 mkdir -p /tmp/notes-dev
-NOTES_DATA_DIR=/tmp/notes-dev NOTES_CLOUD_URL=https://<test worker> notes
+NOTES_DATA_DIR=/tmp/notes-dev NOTES_CLOUD_URL=https://<test worker> build/linux/x64/release/bundle/notes
 ```
 
 Development sessions stay in that instance's plain-text `cloud-session.json`
@@ -149,9 +149,10 @@ For parallel work and independent verification, see [Agent tooling](AGENT_TOOLIN
   device when testing sync on one machine.
 - Synthetic datasets (empty, 50, 500 and a very large note) for manual or
   performance testing: see `docs/PERFORMANCE.md`.
-- Android: use an emulator for experiments. Installing on a real phone with
-  existing data must be an in-place update (`adb install -r`) signed with the
-  release key; never uninstall or clear data.
+- Android: use an emulator for experiments, or the isolated
+  `com.mmoptibuilds.notes.cloudtest` build on a real phone. Agents never install
+  on, update, uninstall, clear or launch the owner's personal app
+  (`com.mmoptibuilds.notes`); see `docs/RELEASE.md` "Acceptance testing".
 
 ## Signing setup (maintainer only)
 

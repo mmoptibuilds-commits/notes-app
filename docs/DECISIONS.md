@@ -277,7 +277,8 @@ restating them. Later approved changes amend this entry with a new date.
   (5) hardening and stabilization, (6) additional platforms, (7) workspaces and
   agent integration. v1.4.0, v1.5.0 and v1.6.0 keep their existing scope.
   Version numbers after 1.6.0 are undecided; the backlog labels these
-  priorities P4–P7.
+  priorities P4–P7. December 31, 2026 is an aspirational stabilization
+  target, not a release deadline or commitment.
 - **Synchronized note history (H017):** investigate during v1.4.0.
   Implementation depends on proven data safety, old-client compatibility,
   storage requirements and compatibility with the future collaboration

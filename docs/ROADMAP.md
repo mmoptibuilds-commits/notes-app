@@ -6,14 +6,14 @@ Approved owner decisions, including release priority and execution policy, are r
 
 ## Release sequence
 
-Releases follow the approved priority order in D23. v1.4.0, v1.5.0 and v1.6.0 keep their scope; version numbers after 1.6.0 are undecided, so later rows are named by priority. Dates are aspirational, not promises. Split or defer unfinished scope rather than weaken data safety.
+Releases follow the approved priority order in D23. v1.4.0, v1.5.0 and v1.6.0 keep their scope; version numbers after 1.6.0 are undecided, so later rows are named by priority. December 31, 2026 remains an aspirational stabilization target, not a release deadline or commitment. Dates are aspirational, not promises. Split or defer unfinished scope rather than weaken data safety.
 
 | Release | Candidate window | Purpose and dependencies | Exit gate |
 | --- | --- | --- | --- |
 | Preparation | Complete | Six skills, four harnesses, isolated worktrees, CI, documentation | PR #8 merged; main CI passed |
 | 1.3.2 | Released | Data integrity: Linux sequence allocation, recovery backups, draft persistence, updater and quarantine safeguards | Crash/recovery, encrypted migration, relevant updater and regression checks |
 | 1.3.3 | Dec 1–4 | Cloud reliability: pagination, attachment downloads, initial upload recovery, request sizing, legacy IDs, retries and relinking | A07–A17 implementation and regression work recorded in v1.3.3 handovers; A18/H003 cleanup deferred without a safe predicate; A19 storage change not needed |
-| 1.4.0 | Dec 4–7 | Editor reliability after safe saves and sync: selection/keyboard, formatting, Undo/Redo, code, find/replace, Markdown shortcuts, bounded history | Mouse, keyboard, touch, reopen and sync regression tests |
+| 1.4.0 | Dec 4–7 | Editor reliability after safe saves and sync: selection/keyboard, formatting, Undo/Redo, code, find/replace, Markdown shortcuts, bounded history investigation (implementation conditional under D23) | Mouse, keyboard, touch, reopen and sync regression tests |
 | 1.5.0 | Dec 7–11 | Everyday UX: desktop controls, organization, templates, links, details, Android toolbar, themes/backgrounds, change log | Responsive, accessibility, keyboard and performance checks |
 | 1.6.0 | Dec 11–16 | Open-note updates, concurrent editing, presence, offline merge and recovery; LAN removal only after cloud parity | Prototype proves convergence, replay, old-peer handling and free-tier budget |
 | Priority 4 (version undecided) | After 1.6.0 | Reminders, widgets, Android sharing and ABI builds, scheduled/encrypted backups, exports | Reminder restart/timezone, backup restore and supported ABI checks |
@@ -37,7 +37,7 @@ Workspace authorization (priority 7) must apply to notes, search, folders, Trash
 - Use the existing [agent tooling](AGENT_TOOLING.md): independent worktrees, ownership, concise handovers, one integration owner for shared migrations/protocol/editor state. No account details or secrets in Git.
 - Execution policy (planner, orchestrator, worker models, spending, delegation) is in D23; operational steps are in [AGENT_TOOLING.md](AGENT_TOOLING.md). Parallel development across releases is allowed in isolated worktrees; integration, verification and publication remain sequential, one release at a time.
 - Reproduce defects before changes; add focused regressions and test old databases/peers. Use synthetic data and isolated backend. Run full relevant Flutter and Worker checks, package smoke checks, and independent review on exact candidate SHA. Record actual commands, results and skips.
-- Finish all autonomous work before requesting consolidated manual device checks. Owner approval is required for merges, signing/publication, production deployment and installs on owner devices; preserve existing release procedures.
+- Finish all autonomous work before requesting consolidated manual device checks. Owner approval is required for merges, signing/publication and production deployment; preserve existing release procedures. Installing on the owner's personal devices is exclusively the owner's responsibility; agents never do it, with or without approval.
 - Update product, architecture, decisions and tests with behavior changes. Do not mark tasks complete without evidence. Keep version numbers and updater trust intact.
 
 ## v1.3.3 integration sequence

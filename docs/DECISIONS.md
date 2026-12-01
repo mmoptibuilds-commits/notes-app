@@ -320,3 +320,8 @@ integration, CLI, MCP and conversations. The P4–P7 labels are retired.
 December 31, 2026 is an aspirational development target, not a deadline;
 reliability is never compromised to meet it. H017 stays an investigation in
 v1.4.0 and public distribution stays deferred indefinitely.
+
+**Amendment 2026-12-01 (merge delegation).** Within the owner-approval rules
+above, the main planner may authorize routine documentation and maintenance
+merges to `main` and safe branch cleanup after verification. Release tagging,
+publishing, signing and production deployment remain owner-approved.

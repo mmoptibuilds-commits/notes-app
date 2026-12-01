@@ -34,7 +34,7 @@ Workspace authorization (priority 7) must apply to notes, search, folders, Trash
 ## Development and release gates
 
 - Each release begins with a current-tree inspection, scoped plan and owner Go. This roadmap PR alone authorizes no application work.
-- Use the existing [agent tooling](AGENT_TOOLING.md): independent worktrees, ownership, concise handovers, one integration owner for shared migrations/protocol/editor state. Prefer two to four genuinely independent workers initially. No account details or secrets in Git.
+- Use the existing [agent tooling](AGENT_TOOLING.md): independent worktrees, ownership, concise handovers, one integration owner for shared migrations/protocol/editor state. No account details or secrets in Git.
 - Execution policy (planner, orchestrator, worker models, spending, delegation) is in D23; operational steps are in [AGENT_TOOLING.md](AGENT_TOOLING.md). Parallel development across releases is allowed in isolated worktrees; integration, verification and publication remain sequential, one release at a time.
 - Reproduce defects before changes; add focused regressions and test old databases/peers. Use synthetic data and isolated backend. Run full relevant Flutter and Worker checks, package smoke checks, and independent review on exact candidate SHA. Record actual commands, results and skips.
 - Finish all autonomous work before requesting consolidated manual device checks. Owner approval is required for merges, signing/publication, production deployment and installs on owner devices; preserve existing release procedures.

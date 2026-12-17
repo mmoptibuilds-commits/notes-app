@@ -192,6 +192,14 @@ signing key, which is kept outside this repository. A locally built APK signed
 with a different key cannot update an existing installation. See
 [third-party notices](docs/THIRD_PARTY_LICENSES.md) before redistributing.
 
+## License
+
+The original Notes source code and documentation are available under the
+[MIT License](LICENSE). Third-party components and bundled fonts retain their
+respective licenses; see [third-party notices](docs/THIRD_PARTY_LICENSES.md)
+and [provenance](docs/PROVENANCE.md). The MIT license does not grant access to
+the hosted private sync service or the official release signing keys.
+
 ## Project documentation
 
 - [Product requirements](docs/PRODUCT.md)

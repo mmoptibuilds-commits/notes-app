@@ -202,6 +202,9 @@ the hosted private sync service or the official release signing keys.
 
 ## Project documentation
 
+- [Combined preview plan](docs/plans/combined-preview/README.md) (proposed features and acceptance checks)
+- [Roadmap](docs/ROADMAP.md)
+
 - [Product requirements](docs/PRODUCT.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Installation](docs/INSTALL.md)

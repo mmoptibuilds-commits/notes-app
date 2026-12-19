@@ -4,7 +4,17 @@ Open each agent at its worktree root. [AGENTS.md](../AGENTS.md) is the project r
 
 ## Roles and models
 
-The execution policy is [DECISIONS.md D23](DECISIONS.md#d23-release-priority-scope-and-execution-policy-2026-12-01); it is authoritative for release priority, models, spending and delegation. Apply it with minimal orchestrator tokens and small, task-specific worker context. Do not use automatic paid fallback. Claude Code alone orchestrates execution, creates worktrees, assigns workers, integrates and requests reviews. The approved workers are GPT-6 Luna through the Codex harness (up to Max reasoning, with 1.5x speed when useful), Gemini 4 Hydrogen through Antigravity (`agy`), and Haiku 5.5 for fast tasks, investigations and reviews. No Sol, OpenCode, T3 Code, unnecessary Codex plugins, new spend or automatic paid fallback. Never assign two writers to the same paths. Integrate, verify and publish one release at a time.
+For the [combined preview](plans/combined-preview/README.md), follow the [D23 amendment](DECISIONS.md#combined-preview-2026-12-19).
+Codex owns integration and assigns one writer per path. Use GPT-6.3 Astra
+with low effort for mechanical checks, medium for isolated changes and high
+for sync, migrations and cross-platform decisions. Antigravity with Helium
+can handle bounded tasks and independent reproduction. Keep handovers small.
+Avoid new spending, automatic paid fallback and unnecessary plugins.
+
+These roles apply to the maintainer's preview. Contributors can use the
+standard [development commands](DEVELOPMENT.md) without an agent account.
+D23 continues to govern other release work. Integrate and verify one release
+at a time. Keep preview code, artifacts and operational details private.
 
 ## Parallel tasks
 
@@ -19,9 +29,9 @@ Each canonical skill is a small `.agents/skills/<name>/SKILL.md`. Generate and c
 
 | Harness | Project rules | Skill discovery |
 |---|---|---|
-| Codex (GPT-6 Luna workers) | `AGENTS.md` | `.agents/skills/`. Inspect the skill picker or call `skills/list` with the worktree as its cwd. [Rules](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Skills](https://learn.chatgpt.com/docs/build-skills) |
-| Claude Code (orchestrator, Haiku 5.5 workers) | `CLAUDE.md` imports `AGENTS.md` | `.claude/skills/`. Inspect `/skills` and use `/context all` for memory files. [Rules](https://code.claude.com/docs/en/memory) · [Skills](https://code.claude.com/docs/en/skills) |
-| Google Antigravity, `agy` (Gemini 4 Hydrogen workers) | `AGENTS.md` | `.agents/skills/`. Use CLI `/skills` or the app's Installed customizations panel. [Discovery](https://antigravity.google/docs/customization-discovery/) |
+| Codex (preview lead) | `AGENTS.md` | `.agents/skills/`. Inspect the skill picker or call `skills/list` with the worktree as its cwd. [Rules](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Skills](https://learn.chatgpt.com/docs/build-skills) |
+| Claude Code | `CLAUDE.md` imports `AGENTS.md` | `.claude/skills/`. Inspect `/skills` and use `/context all` for memory files. [Rules](https://code.claude.com/docs/en/memory) · [Skills](https://code.claude.com/docs/en/skills) |
+| Google Antigravity, `agy` (preview support) | `AGENTS.md` | `.agents/skills/`. Use CLI `/skills` or the app's Installed customizations panel. [Discovery](https://antigravity.google/docs/customization-discovery/) |
 
 Graphify is an [optional local navigation aid](GRAPHIFY.md). External skills are [on-demand references](EXTERNAL_SKILLS.md). Neither is required by CI or the native app.
 

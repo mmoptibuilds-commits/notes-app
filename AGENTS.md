@@ -15,6 +15,7 @@ that apply to the task.
 | Toolchain, commands, testing, visual review | `docs/DEVELOPMENT.md` |
 | Task ownership, worktrees, handovers and skills | `docs/AGENT_TOOLING.md` |
 | Release scope and work queue | `docs/ROADMAP.md`, `docs/BACKLOG.md` |
+| Combined preview scope and checks | [Preview plan](docs/plans/combined-preview/README.md) |
 | Why things are the way they are | `docs/DECISIONS.md` |
 | Release history | `CHANGELOG.md` |
 | Releasing, signing, update trust | `docs/RELEASE.md`, `docs/UPDATES.md` |
@@ -39,9 +40,11 @@ Run native experiments only with a build executable (for example `build/linux/x6
 
 ## Parallel work
 
-- Execution policy and release priority: `docs/DECISIONS.md` D23. Claude Code
-  is the sole execution orchestrator; ChatGPT is the main planner. No new
-  expenditure.
+- Follow [D23 and its preview amendment](docs/DECISIONS.md#combined-preview-2026-12-19). Codex
+  coordinates the combined preview. Antigravity can assist with focused tasks.
+  The plan alone grants no approval to start application work. No new spending.
+- Keep preview branches local or on an approved private remote. Branches on
+  this public repository are public even when their names start with `private/`.
 - Claim a task and its paths before editing. Use a separate branch and worktree.
   Parallel work across releases is allowed; integration, verification and
   publication stay sequential.

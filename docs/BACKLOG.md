@@ -4,6 +4,10 @@ Planning register. Stable baseline v1.3.3 (build 20261201, published 2026-12-01)
 
 The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 remain stable. Audit rows overlap feature rows and are not additional independent implementation tasks. Evidence references came from the prior inventory; line numbers can drift, and reported bugs must be checked against the current tree. Release targets follow [DECISIONS.md D23](DECISIONS.md#d23-release-priority-scope-and-execution-policy-2026-12-01) and its amendments. A proposed target is not a commitment. Use ready, in progress, blocked, in review and done only when a task has been explicitly authorized or evidence supports the status. Record owner, branch, base/head SHA and acceptance evidence in the linked issue or task handover; unassigned rows have no worker or branch yet.
 
+The [combined preview](plans/combined-preview/README.md) evaluates several milestones together.
+Its [checks](plans/combined-preview/08-acceptance.md) do not confer shipped
+status. The [D23 amendment](DECISIONS.md#combined-preview-2026-12-19) governs scope changes.
+
 ## Feature inventory (108)
 
 
@@ -26,7 +30,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | H013 | Markdown typing shortcuts | 1.4.0 | proposed | Test the handlers on Android first. Enable the ones that pass, and write the rest with the same pattern. | flutter_quill 11.6.0 lib/src/editor/raw_editor/config/events/standard_char_shortcuts/block_shortcut_events_handlers.dart:10-46 (handlers); lib/src/editor/config/editor_config.dart:34 (default const []); lib/src/editor/raw_editor/config/events/space_shortcut_events.dart:10 (experimental); no spaceShortcutEvents in Notes lib (grep); Everything App "Markdown typing" (shipped) |
 | H014 | Slash commands in the editor | Excluded | excluded | Excluded by owner. Keep existing library search shortcut. | lib/ui/shortcuts/shortcut_defs.dart:110-118 (slash binding, requiresNoTextFocus); lib/ui/shortcuts/shortcut_intents.dart:16-18; Everything App "Slash commands" (shipped) |
 | H015 | Syntax highlighting in code blocks | 1.4.0 | proposed | Language labels, syntax highlighting, Copy and word-wrap controls; evaluate maintained dependencies. | pubspec.yaml (no highlighter package); Everything App "Syntax highlighting" (shipped) |
-| H016 | Wiki links and backlinks (optional) | 1.5.0 | proposed | Accepted: searchable internal note links and backlinks in details; choose a compatible representation. | No wiki or backlink code in lib (grep); docs/PRODUCT.md:28 (links as formatting); Everything App "In-note wiki links" (shipped) and "Backlinks panel" (idea) |
+| H016 | Wiki links and backlinks (optional) | 1.5.0 | proposed | Search for a note to link and return with Back. Omit automatic backlinks from the preview. | No wiki or backlink code in lib (grep); docs/PRODUCT.md:28 (links as formatting); Everything App "In-note wiki links" (shipped) and "Backlinks panel" (idea) |
 | H017 | Note version history (your call) | 1.4.0 investigate; implementation conditional | investigate | Investigate in 1.4.0; implement only after D23 gates (data safety, old-client compatibility, storage, collaboration compatibility). Synchronized recoverable history; target latest 30 versions or 30 days subject to storage. Define exact retention before implementation; never prune pending operations. | No revision or history table in lib/data (grep); docs/DECISIONS.md:46 (D6, sync model); Everything App "Note version history" (idea) |
 | H018 | Checklist filter in the library | 1.5.0 | proposed | Add a library scope for notes with open checklist items. note_card.dart already shows progress. | lib/data/models.dart:79 (NoteScope: active, archived, trash, conflicts); lib/ui/library/note_card.dart:349-350; Everything App "Checklists and tasks virtual folder" (shipped) |
 | H019 | Minimal editor mode | 1.5.0 | proposed | Hide the toolbar and chrome until typing or selection, and store the choice in settings. | No minimal or focus mode in lib/ui (grep); lib/ui/settings/toolbar_settings_screen.dart; Everything App "Minimal note editor mode" (shipped) |
@@ -46,15 +50,15 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 | ID | Item | Candidate target | Status | Decision / next action | Historical evidence |
 | --- | --- | --- | --- | --- | --- |
-| H031 | Separate workspaces | 2.0.0 | proposed | Separate workspace access, folders, search, Trash, history and optional chat. Agents have no personal-workspace access. | docs/PRODUCT.md:17 (folders flat), :53 (up to five devices, no accounts) |
+| H031 | Separate workspaces | Unscheduled | shelved | Historical proposal only. Separate workspace access, folders, search, Trash, history and optional chat. Agents have no personal-workspace access. | docs/PRODUCT.md:17 (folders flat), :53 (up to five devices, no accounts) |
 
 ### Agents: CLI and MCP
 
 | ID | Item | Candidate target | Status | Decision / next action | Historical evidence |
 | --- | --- | --- | --- | --- | --- |
-| H032 | CLI for agents | 2.0.0 | proposed | Use shared authenticated cloud API, not direct database access. CLI emits text and JSON. | github.com/HKUDS/CLI-Anything (Apache-2.0) |
-| H033 | MCP server so every agent can connect | 2.0.0 | proposed | Shared API and remote MCP; optional STDIO adapter if needed. | pub.dev mcp_dart (MIT); github modelcontextprotocol/python-sdk (MIT, v2 current) |
-| H034 | Agent workspace with notes and chat | 2.0.0 | proposed | External agents, channels, threads, DMs, mentions, attachments and offline message queue; no auto-wakeup. | Your request |
+| H032 | CLI for agents | Unscheduled | shelved | Historical proposal only. Use shared authenticated cloud API, not direct database access. CLI emits text and JSON. | github.com/HKUDS/CLI-Anything (Apache-2.0) |
+| H033 | MCP server so every agent can connect | Unscheduled | shelved | Historical proposal only. Shared API and remote MCP; optional STDIO adapter if needed. | pub.dev mcp_dart (MIT); github modelcontextprotocol/python-sdk (MIT, v2 current) |
+| H034 | Agent workspace with notes and chat | Unscheduled | shelved | Historical proposal only. External agents, channels, threads, DMs, mentions, attachments and offline message queue; no auto-wakeup. | Your request |
 
 ### Reminders and alerts
 
@@ -68,8 +72,8 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | H040 | Reminders on Linux (unverified) | 1.7.0 | proposed | Test on the laptop before promising reminders there. If delivery needs the app open, say so in the UI. | flutter_local_notifications 23.0.4 CHANGELOG.md:348 (old entry); flutter_local_notifications 23.0.4 README.md:928 (zonedSchedule takes a TZDateTime) |
 | H041 | Reminders across several devices | 1.7.0 | proposed | Choose devices for each reminder; Done everywhere; Snooze current or all. | docs/PRODUCT.md:58 (what sync covers) |
 | H042 | Two new dependencies for reminders (your call) | 1.7.0 | proposed | Select dependencies after platform verification and record in DECISIONS.md; no blanket dependency approval. | pubspec.yaml (neither package listed); flutter_local_notifications 23.0.4 README.md:928; your dependency rule |
-| H043 | Calendar export (ICS, later) | Later | deferred | Write due dates to an .ics file later. Keep bill dates out (see the row). | Everything App "Calendar export (ICS)" (idea) |
-| H044 | Push notifications on mobile and desktop | 1.7.0 | proposed | Reminder alerts on selected enabled devices; note-change notifications limited to selected agent workspaces or important events. Push conditional on zero new infrastructure spend. | docs/PRODUCT.md:53 (no always-on server); unifiedpush.org (needs a distributor server; Android and Linux) |
+| H043 | Calendar export (ICS) | Outside preview | deferred | No calendar integration in the preview. | Everything App "Calendar export (ICS)" (idea) |
+| H044 | Push notifications on mobile and desktop | 1.7.0 | proposed | Reminder alerts on selected devices, conditional on permission and zero new infrastructure cost. | docs/PRODUCT.md:53 (no always-on server); unifiedpush.org (needs a distributor server; Android and Linux) |
 
 ### Android, widgets and system
 
@@ -78,7 +82,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | H045 | Test predictive back on Android 16 | 1.7.0 | proposed | Test the back gesture and three-button navigation from the editor, a selection, search, sync and Trash. | android/app/build.gradle.kts:25 (targetSdk from Flutter); android/app/src/main/AndroidManifest.xml (no enableOnBackInvokedCallback); android/app/src/main/kotlin/com/mmoptibuilds/notes/MainActivity.kt (no back override); lib/ui/library/library_screen.dart:603-606 (PopScope); developer.android.com/about/versions/16/summary (predictive back default); developer.android.com/about/versions/16/behavior-changes-16 (temporary opt-out) |
 | H046 | Monochrome launcher icon | 1.7.0 | proposed | Add a monochrome layer to the adaptive launcher icon, and test it on Android 13 or later. | No monochrome resource in android/app/src (grep); Everything App "Material You adaptive monochrome launcher icon" (shipped) |
 | H047 | Launcher shortcuts | 1.7.0 | proposed | Add new note, new checklist and search as launcher shortcuts. Linux needs its own answer, which is not checked. | No shortcuts.xml or shortcut references in android/app/src (grep); Everything App "App launcher shortcuts" (shipped) |
-| H048 | Home screen widgets | 1.7.0 | proposed | Quick capture, interactive checklist, pinned notes, single-note widget. Reminder and agent activity widgets later. | No AppWidget code in android/ or lib/ (grep); Everything App "Notes quick-capture widget" and "Checklist widget with multi-note cycling" (shipped) |
+| H048 | Home screen widgets | 1.7.0 | proposed | Quick capture, interactive checklist, pinned notes, single-note widget. | No AppWidget code in android/ or lib/ (grep); Everything App "Notes quick-capture widget" and "Checklist widget with multi-note cycling" (shipped) |
 | H049 | Receive text and images from other apps | 1.7.0 | proposed | Add the SEND intent filters in AndroidManifest.xml, then route text and images into a new or existing note. | android/app/src/main/AndroidManifest.xml:33-43 (only MAIN/LAUNCHER and MY_PACKAGE_REPLACED filters); Everything App "Share into notes" (shipped) and "Shared images always open a note" (upgrade) |
 | H050 | Send selected text from another app into a new note | 1.7.0 | proposed | Register a PROCESS_TEXT activity, route the selected text into a new note, and test it from another app's selection menu. | android/app/src/main/AndroidManifest.xml:55-60 (queries block only); Everything App "Process text action" (listed in its map) |
 | H051 | Replace the deprecated activity result code | 1.7.0 | proposed | Move MainActivity off onActivityResult and onRequestPermissionsResult, then remove the suppress lines. | android/app/src/main/kotlin/com/mmoptibuilds/notes/MainActivity.kt:50 (startActivityForResult), 57-66 (onRequestPermissionsResult), 68-74 (onActivityResult) |
@@ -100,7 +104,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 
 | ID | Item | Candidate target | Status | Decision / next action | Historical evidence |
 | --- | --- | --- | --- | --- | --- |
-| H060 | Browser client for iPhone | 1.9.0 | proposed | Online-first rich text and photos, existing cloud backend. Home Screen install and notifications if feasible for $0. | docs/PRODUCT.md:11 (keep iOS and web possible, do not build them), :77 (iOS and web builds excluded); earlier pass: Safari and Firefox have no raw TCP |
+| H060 | Browser client for iPhone | 1.9.0 | proposed | Test offline editing and photos after setup, including Safari and Home Screen restarts. | docs/PRODUCT.md:11 (keep iOS and web possible, do not build them), :77 (iOS and web builds excluded); earlier pass: Safari and Firefox have no raw TCP |
 
 ### Sync
 
@@ -212,7 +216,7 @@ The original inventory IDs H001–H108 and consolidated audit IDs A01–A24 rema
 | R02 | Android editor toolbar customization and quick settings | 1.5.0 | Proposed; long press reorder/hide/reset |
 | R03 | Library/editor backgrounds, device default and optional per-note override | 1.5.0 | Proposed; solid, gradient and image, retain contrast |
 | R04 | Live open-note updates, presence, deterministic merge and recovery | 1.6.0 | Proposed; H067/H068; 1–3s target conditional |
-| R05 | Agent identity, authorization, offline message queue, DMs and mentions | 2.0.0 | Proposed; H031–H034; private workspace inaccessible |
+| R05 | Agent identity, authorization, offline message queue, DMs and mentions | Unscheduled | Shelved with H031–H034 under D23 |
 | R06 | Windows desktop then responsive iPad web layout | 1.9.0 | Proposed; actual platform tests |
 | R07 | Cross-device reminder targeting and four Android widgets | 1.7.0 | Proposed; H041/H048 |
 | R08 | Public offline distribution | Deferred indefinitely (D23) | Deferred; keep the item; if revived, no dependency on private backend and self-hosted sync separately evaluated |

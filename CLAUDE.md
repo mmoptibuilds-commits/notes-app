@@ -1,6 +1,8 @@
 @AGENTS.md
 
-Claude Code is the sole execution orchestrator (policy: `docs/DECISIONS.md` D23); delegate worker tasks per `docs/AGENT_TOOLING.md`.
+For the combined preview, Codex coordinates the work. Follow the
+[D23 amendment](docs/DECISIONS.md#combined-preview-2026-12-19) and [task ownership rules](docs/AGENT_TOOLING.md).
+Do not start a second coordinator or assume access to any device or service.
 
 Invoke Notes project skills from `.claude/skills/`. Edit their canonical sources in `.agents/skills/`.
 

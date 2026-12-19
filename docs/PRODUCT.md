@@ -1,5 +1,7 @@
 # Product requirements
 
+This page describes the v1.3.3 baseline. See the [combined preview plan](plans/combined-preview/README.md) for proposed changes.
+
 Notes replaces the note-taking part of Everything App ("Note Book") for one
 person across up to five of their own devices. Speed, compact layouts,
 simplicity and intuitive editing matter more than feature count.
@@ -8,7 +10,7 @@ simplicity and intuitive editing matter more than feature count.
 
 - Android (target device: Nothing Phone (2)).
 - Native Linux (CachyOS, GNOME, Wayland).
-- Keep iOS and web possible; do not build them.
+- The current release has no iOS or web build.
 
 ## Accepted features
 

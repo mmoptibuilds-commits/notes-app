@@ -278,6 +278,10 @@ to or replacing the production app's local cloud session. Live tests must use
 the isolated test Worker.
 
 ## D23. Release priority, scope and execution policy (2026-12-01)
+
+> For the current preview, use the [19 December amendment](#combined-preview-2026-12-19)
+> for roles, scope and approval boundaries. The original decision follows.
+
 Approved by the owner at the v1.3.3 stable baseline. This is the single
 authoritative record of these decisions; other documents link here instead of
 restating them. Later approved changes amend this entry with a new date.
@@ -325,3 +329,31 @@ v1.4.0 and public distribution stays deferred indefinitely.
 above, the main planner may authorize routine documentation and maintenance
 merges to `main` and safe branch cleanup after verification. Release tagging,
 publishing, signing and production deployment remain owner-approved.
+
+### Combined preview (2026-12-19)
+
+This amendment supersedes conflicting parts of D23 for the
+[combined preview](plans/combined-preview/README.md) and its documentation.
+Keep earlier decisions as history.
+
+- **Development.** Codex leads this work in place of the earlier Claude-only
+  coordinator. Prefer GPT-6.3 Astra for integration and difficult decisions.
+  Use low to high reasoning according to risk. Antigravity with Helium can
+  assist with focused tasks. Use available, authorized resources only. No new
+  spending or automatic paid fallback. Contributors need no agent subscription.
+- **Product.** Keep instant offline capture and the card library. Redesign the
+  library and editor. Exclude calendar, Kanban and in-app AI. Retire the old
+  agent workspace, CLI, MCP and chat proposal from the active release plan.
+  Preserve its inventory IDs. The 2.0 scope is open.
+- **Preview.** Evaluate the selected work together in one private candidate.
+  Target Android, Linux, Windows and web, including offline use on iPhone
+  after initial setup. This does not assign a release number or change
+  sequential release, verification, history or compatibility gates.
+- **Open source.** The source and documentation are public under the MIT
+  license. R08 concerns broader distribution and remains deferred. Hosted
+  sync, credentials, signing keys, private test data and candidate artifacts
+  stay separate. Keep private work off public branches.
+- **Authority.** This change records the plan and development roles only.
+  Application work requires a separate owner go-ahead. Existing rules for
+  review, merges, personal installations, signing, tagging, publication
+  and production deployment continue to apply.
